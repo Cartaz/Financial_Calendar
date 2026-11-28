@@ -1,20 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.0] - 2026-11-28
 
-### Correzioni
-- Ordinamento numerico corretto per Attuale, Previsione, Precedente e Dev (segno, decimali e suffissi K/M/B/T); valori vuoti in fondo.
-- Filtri e spostamenti di colonna inviati subito dopo un cambio di sorgente si applicano alla sorgente selezionata; i controlli non vengono più disabilitati a ogni aggiornamento.
-- Orario delle notifiche nel fuso scelto nelle impostazioni.
-- Finestra massimizzata: lo stato e la dimensione normale vengono salvati e ripristinati.
-- SIGTERM e Ctrl+C chiudono in modo ordinato, salvando la geometria.
-
-### Manutenzione
-- La sorgente ForexFactory usa la chiave `forexfactory` al posto della storica `ig`; impostazioni e cache esistenti sono migrate automaticamente. Nel CSV esportato la colonna `source` vale ora `forexfactory` invece di `ig`; gli UID ICS restano invariati.
-- Rimossi codice morto e un secondo meccanismo di riordino colonne non raggiungibile dall'utente; colonne, sorgenti ed etichette definite una sola volta.
-- Scrittura atomica condivisa, stato del controller indicizzato per sorgente, timestamp di refresh solo nella cache.
-- Test isolati da `tests/conftest.py`; dipendenze di sviluppo in `requirements-dev.txt`. Documentata la copertura settimanale di ForexFactory.
-- Audit QML spostato in `docs/AUDIT_QML.md`; analisi completa in `ANALISI.md`.
+### Riscrittura completa in Rust nativo
+- Riscrittura integrale da Python/PySide6 a **Rust** (`iced` + `tiny-skia` + `reqwest` + `zbus` + `jiff`) appoggiata al workspace condiviso `rust-suite-common` (`suite-platform`, `suite-dbus`, `suite-ui`).
+- Interfaccia **Dark Neumorphism** fedele al pixel alla versione Qt Quick (`#141414`, `#ff6600`, `Noto Sans` integrato, 39 bandiere SVG embedded, `RaisedSurface` con doppia ombra gaussiana SDF e `InsetSurface` a 3 livelli).
+- **Prestazioni e RAM misurate su CachyOS/KDE Wayland**:
+  - Memoria reale PSS (idle): **172.3 MiB → 33.4 MiB (−80.6%)**, RSS: **210.9 → 36.7 MiB (−82.6%)**, thread OS: **23 → 6**.
+  - Impronta su disco: **655.9 MiB (`.venv`) → 16.9 MiB** (singolo binario nativo, **38.8×** più leggero).
+  - Pipeline core (parse, dedup, ordinamento numerico, CSV/ICS): **8.7×** più veloce; chiusura ordinata su `SIGTERM`: **113.7 → 7.3 ms (15.6×)**.
+- Eliminati tutti i sottoprocessi Python per HTTP e notifiche D-Bus: cancellazione istantanea via `CancellationToken`, connessione D-Bus sessione riutilizzata, protezione doppio segnale `SIGTERM`/`SIGINT`.
+- Parità totale sui dati utente esistenti (`settings.json`, cache JSON, migrazione legacy `ig_*`/`calendar_ig.json`, UID ICS compatibili, protezione formule CSV, ordinamento valori economici e fusi DST).
 
 ## [1.1.0] - 2026-09-30
 

@@ -12,59 +12,34 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.14"]
-    env:
-      QT_QPA_PLATFORM: offscreen
-      QT_QUICK_BACKEND: software
-
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
+          components: rustfmt, clippy
 
-      - name: Install Qt runtime libraries
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux desktop build libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri dbus-x11 xvfb libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
 
       - name: Installer syntax check
         run: bash -n install.sh
 
-      - name: Python compile check
-        run: python -m compileall -q main.py config core ui tests
+      - name: Format check
+        run: cargo fmt --all -- --check
 
-      - name: Ruff
-        run: ruff check --target-version py312 --select E4,E7,E9,F main.py config core ui tests
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: QML lint
-        run: pyside6-qmllint ui/qml/*.qml
+      - name: Test suite
+        run: cargo test --locked
 
-      - name: QML load
-        run: python -m ui.validate
-
-      - name: OpenGL scene and Qt bundled shadow shaders
-        env:
-          QT_QPA_PLATFORM: xcb
-          QT_QUICK_BACKEND: rhi
-          QSG_RHI_BACKEND: opengl
-          LIBGL_ALWAYS_SOFTWARE: "1"
-        run: |
-          xvfb-run -a python -m ui.validate --require-rhi
-          xvfb-run -a python -m pytest tests/test_qml_migration.py -q
-
-      - name: Test suite including real D-Bus transport
-        run: dbus-run-session -- python -m pytest tests -q
+      - name: Release build
+        run: cargo build --release --locked
 
   publish:
     if: >-
@@ -83,11 +58,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          VERSION="$(python3 - <<'PY'
-          from config.constants import AppMeta
-          print(AppMeta.VERSION)
-          PY
-          )"
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
 
