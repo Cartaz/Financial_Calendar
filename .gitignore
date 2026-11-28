@@ -28,3 +28,4 @@ dist/
 # Local logs and temporary files
 *.log
 *.tmp
+/target
