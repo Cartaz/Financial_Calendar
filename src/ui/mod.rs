@@ -1,5 +1,8 @@
 //! Pixel-exact Dark Neumorphism UI matching `ui/qml/Main.qml` and components.
 
+mod neumorphic;
+mod styles;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -7,11 +10,11 @@ use std::time::{Duration, Instant};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Column, Container, Row, Space, button, column, container, mouse_area, opaque, pick_list, row,
-    scrollable, stack, svg, text, text_input, tooltip,
+    Column, Container, Row, Scrollable, Space, button, column, container, mouse_area, opaque,
+    pick_list, row, scrollable, stack, svg, text, text_input, tooltip,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Size,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Point, Size,
     Subscription, Task, event, window,
 };
 use jiff::Timestamp;
@@ -19,10 +22,26 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use suite_dbus::{DesktopNotifier, save_file_dialog};
 use suite_platform::{LogBuffer, XdgPaths};
-use suite_ui::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
-use suite_ui::styles;
 use suite_ui::theme::ThemeTokens;
+use suite_ui::window_root;
 use tokio_util::sync::CancellationToken;
+
+use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
+
+/// Crisp 7x4 chevron SVG matching `NeuComboBox.qml`'s `"⌄"` indicator in `Theme.muted` (`#878787`).
+const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 4"><path d="M0.7 0.7 L3.5 3.2 L6.3 0.7" fill="none" stroke="#878787" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+/// Exact Qt `QFontMetrics` integer line heights for Noto Sans so every row, header,
+/// control, and modal lands on exact integer pixel coordinates matching `Main.qml`.
+const LH_23: text::LineHeight = text::LineHeight::Absolute(Pixels(32.0));
+const LH_22: text::LineHeight = text::LineHeight::Absolute(Pixels(30.0));
+const LH_13: text::LineHeight = text::LineHeight::Absolute(Pixels(18.0));
+const LH_12: text::LineHeight = text::LineHeight::Absolute(Pixels(17.0));
+const LH_11: text::LineHeight = text::LineHeight::Absolute(Pixels(15.0));
+const LH_10: text::LineHeight = text::LineHeight::Absolute(Pixels(14.0));
+
+/// Qt Quick `Popup { modal: true }` overlay dim color measured from PySide6 6.11 (`rgba(40,40,42,0.50)`).
+const MODAL_BACKDROP: Color = Color::from_rgba(40.0 / 255.0, 40.0 / 255.0, 42.0 / 255.0, 0.50);
 
 use crate::core::cache::CalendarCache;
 use crate::core::calendar_view::{CalendarView, SourceState, ViewRow, build_calendar_view};
@@ -160,6 +179,7 @@ pub struct FinancialCalendarApp {
 
     // Embedded SVG handles cache (zero per-frame re-parsing)
     flag_handles: HashMap<&'static str, svg::Handle>,
+    chevron_handle: svg::Handle,
     #[allow(dead_code)]
     started_at: Instant,
 }
@@ -293,6 +313,7 @@ impl FinancialCalendarApp {
                 }
                 map
             },
+            chevron_handle: svg::Handle::from_memory(CHEVRON_SVG),
             started_at: Instant::now(),
         };
 
@@ -997,6 +1018,7 @@ impl FinancialCalendarApp {
         let mut btn = button(
             text(txt)
                 .size(13)
+                .line_height(LH_13)
                 .wrapping(text::Wrapping::None)
                 .width(Length::Shrink)
                 .height(Length::Fill)
@@ -1018,27 +1040,84 @@ impl FinancialCalendarApp {
             .width(Length::Shrink)
             .min_width(78.0)
             .opacity(if enabled { 1.0 } else { 0.4 })
+            .interactive(!checked && enabled)
+            .into()
+    }
+
+    fn neu_combo<'a, T, L, V, F>(
+        &self,
+        options: L,
+        selected: Option<V>,
+        width: f32,
+        on_selected: F,
+    ) -> Element<'a, Message>
+    where
+        T: ToString + PartialEq + Clone + 'a,
+        L: std::borrow::Borrow<[T]> + 'a,
+        V: std::borrow::Borrow<T> + 'a,
+        F: Fn(T) -> Message + 'a,
+    {
+        let picker = pick_list(options, selected, on_selected)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 11.0,
+                right: 28.0,
+                bottom: 11.0,
+                left: 14.0,
+            })
+            .text_size(13)
+            .text_line_height(LH_13)
+            .handle(pick_list::Handle::None)
+            .style(styles::neu_pick_list)
+            .menu_style(styles::neu_pick_list_menu);
+
+        let chevron_overlay = container(
+            svg(self.chevron_handle.clone())
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(4.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 22.0,
+            right: 15.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .align_x(Horizontal::Right)
+        .align_y(Vertical::Top);
+
+        neu_raised_soft(stack![picker, chevron_overlay])
+            .radius(ThemeTokens::CONTROL_RADIUS)
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(40.0))
+            .interactive(true)
             .into()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        // 1. Header bar (Main.qml:31-43)
+        // 1. Header bar (Main.qml:31-43, exact 53px height = 32 + 4 + 17, spacing 5)
         let title_font = Font {
-            weight: iced::font::Weight::Semibold,
+            // Noto Sans SemiBold is not installed everywhere, and would fall back to Bold.
+            weight: iced::font::Weight::Medium,
             ..Font::with_name(ThemeTokens::FONT_NAME)
         };
         let title_col = column![
             text("Calendario finanziario")
                 .size(23)
+                .line_height(LH_23)
                 .font(title_font)
                 .color(ThemeTokens::TEXT),
-            text(&self.view.status).size(12).color(ThemeTokens::MUTED),
+            text(&self.view.status)
+                .size(12)
+                .line_height(LH_12)
+                .color(ThemeTokens::MUTED),
         ]
         .spacing(4);
 
         let header_bar = row![
             title_col,
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             self.neu_btn(
                 "Aggiorna tutto",
                 40.0,
@@ -1064,7 +1143,8 @@ impl FinancialCalendarApp {
                 Some(Message::ToggleLogs),
             ),
         ]
-        .spacing(6)
+        .spacing(5)
+        .height(Length::Fixed(53.0))
         .align_y(Alignment::Center);
 
         // 2. Source selector bar (Main.qml:44-66, height 62px, 3 equal buttons, spacing 14px)
@@ -1081,7 +1161,7 @@ impl FinancialCalendarApp {
                 }
             );
             let inner = button(
-                container(text(btn_label).size(13))
+                container(text(btn_label).size(13).line_height(LH_13))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Horizontal::Center)
@@ -1104,11 +1184,12 @@ impl FinancialCalendarApp {
             .radius(ThemeTokens::CONTROL_RADIUS)
             .width(Length::FillPortion(1))
             .height(Length::Fixed(62.0))
+            .interactive(!is_active)
             .into();
 
             let wrapped = tooltip(
                 surface,
-                container(text(&src.status).size(12))
+                container(text(&src.status).size(12).line_height(LH_12))
                     .padding([6, 10])
                     .style(styles::tooltip_box),
                 tooltip::Position::Bottom,
@@ -1120,62 +1201,35 @@ impl FinancialCalendarApp {
         let active = self.view.active_source;
         let region_options: Vec<String> = REGIONS.iter().map(|s| (*s).to_string()).collect();
         let current_region = Some(self.settings.data.selected_region(active).to_string());
-        let region_picker = neu_raised_soft(
-            pick_list(region_options, current_region, Message::SetRegion)
-                .width(Length::Fixed(126.0))
-                .padding([10, 14])
-                .text_size(13)
-                .handle(pick_list::Handle::Arrow {
-                    size: Some(iced::Pixels(12.0)),
-                })
-                .style(styles::neu_pick_list)
-                .menu_style(styles::neu_pick_list_menu),
-        )
-        .radius(ThemeTokens::CONTROL_RADIUS)
-        .height(Length::Fixed(40.0));
+        let region_picker =
+            self.neu_combo(region_options, current_region, 126.0, Message::SetRegion);
 
         let impact_options: Vec<String> = IMPACT_FILTER_OPTIONS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
         let current_impact = Some(self.settings.data.selected_impact(active).to_string());
-        let impact_picker = neu_raised_soft(
-            pick_list(impact_options, current_impact, Message::SetImpact)
-                .width(Length::Fixed(126.0))
-                .padding([10, 14])
-                .text_size(13)
-                .handle(pick_list::Handle::Arrow {
-                    size: Some(iced::Pixels(12.0)),
-                })
-                .style(styles::neu_pick_list)
-                .menu_style(styles::neu_pick_list_menu),
-        )
-        .radius(ThemeTokens::CONTROL_RADIUS)
-        .height(Length::Fixed(40.0));
+        let impact_picker =
+            self.neu_combo(impact_options, current_impact, 126.0, Message::SetImpact);
 
-        let range_picker = neu_raised_soft(
-            pick_list(
-                QuickRange::DISPLAY_OPTIONS.as_slice(),
-                Some(self.quick_range),
-                Message::SetQuickRange,
-            )
-            .width(Length::Fixed(156.0))
-            .padding([10, 14])
-            .text_size(13)
-            .handle(pick_list::Handle::Arrow {
-                size: Some(iced::Pixels(12.0)),
-            })
-            .style(styles::neu_pick_list)
-            .menu_style(styles::neu_pick_list_menu),
-        )
-        .radius(ThemeTokens::CONTROL_RADIUS)
-        .height(Length::Fixed(40.0));
+        let range_picker = self.neu_combo(
+            QuickRange::DISPLAY_OPTIONS.as_slice(),
+            Some(self.quick_range),
+            156.0,
+            Message::SetQuickRange,
+        );
 
         let search_field = neu_inset(
             text_input("Cerca evento o valore…", &self.search_input)
                 .on_input(Message::SearchEdited)
-                .padding([10, 14])
+                .padding(Padding {
+                    top: 11.0,
+                    right: 14.0,
+                    bottom: 11.0,
+                    left: 14.0,
+                })
                 .size(13)
+                .line_height(LH_13)
                 .style(styles::neu_text_input)
                 .width(Length::Fill),
         )
@@ -1185,14 +1239,16 @@ impl FinancialCalendarApp {
 
         let filters_row = row![region_picker, impact_picker, range_picker, search_field]
             .spacing(12)
+            .height(Length::Fixed(40.0))
             .align_y(Alignment::Center);
 
-        // 4. Summary & Export row (Main.qml:101-107)
+        // 4. Summary & Export row (Main.qml:101-107, spacing 5, height 32)
         let can_export = !self.exporting && !self.view.rows.is_empty();
         let summary_row = row![
             container(
                 text(&self.view.summary)
                     .size(13)
+                    .line_height(LH_13)
                     .color(ThemeTokens::ACCENT)
                     .wrapping(text::Wrapping::None)
             )
@@ -1200,6 +1256,7 @@ impl FinancialCalendarApp {
             .clip(true),
             text(format!("{} eventi", self.view.rows.len()))
                 .size(13)
+                .line_height(LH_13)
                 .color(ThemeTokens::MUTED)
                 .wrapping(text::Wrapping::None),
             self.neu_btn(
@@ -1219,7 +1276,8 @@ impl FinancialCalendarApp {
                 Some(Message::ExportClicked("ics")),
             ),
         ]
-        .spacing(8)
+        .spacing(5)
+        .height(Length::Fixed(32.0))
         .align_y(Alignment::Center);
 
         // 5. Table Card (Main.qml:108-220, RaisedSurface strong radius 22, inner margin 10)
@@ -1239,14 +1297,14 @@ impl FinancialCalendarApp {
             None
         };
         if let Some((txt, col)) = banner_text {
-            main_col = main_col.push(text(txt).size(13).color(col));
+            main_col = main_col.push(text(txt).size(13).line_height(LH_13).color(col));
         }
 
-        // 7. Collapsible Log Pane (Main.qml:222-248)
+        // 7. Collapsible Log Pane (Main.qml:437-463, Copia log anchored flush top-right)
         if self.show_logs {
-            let log_h = (self.window_size.height * 0.2).clamp(90.0, 160.0);
+            let log_h = (self.window_size.height * 0.2).round().clamp(90.0, 160.0);
             let entries = self.logs.snapshot();
-            let mut log_list = Column::new().spacing(2).width(Length::Fill);
+            let mut log_list = Column::new().spacing(0).width(Length::Fill);
             for entry in entries {
                 let col = if entry.level == "ERROR" {
                     ThemeTokens::ACCENT
@@ -1259,30 +1317,45 @@ impl FinancialCalendarApp {
                         entry.time, entry.level, entry.message
                     ))
                     .size(11)
+                    .line_height(LH_11)
                     .color(col),
                 );
             }
             let log_scroll = scrollable(log_list)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .scroller_width(6)
+                        .margin(0),
+                ))
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .style(styles::neu_scrollbar);
 
-            let copy_btn = self.neu_btn(
+            let log_area = container(log_scroll)
+                .padding(Padding {
+                    top: 12.0,
+                    right: 108.0,
+                    bottom: 12.0,
+                    left: 12.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            let copy_btn = container(self.neu_btn(
                 "Copia log",
-                34.0,
+                40.0,
                 false,
                 false,
                 true,
                 Some(Message::CopyLogs),
-            );
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Top);
 
-            let log_content = row![log_scroll, copy_btn]
-                .spacing(12)
-                .padding(12)
-                .width(Length::Fill)
-                .height(Length::Fill);
-
-            let log_pane = neu_inset(log_content)
+            let log_pane = neu_inset(stack![log_area, copy_btn])
                 .radius(ThemeTokens::CONTROL_RADIUS)
                 .width(Length::Fill)
                 .height(Length::Fixed(log_h));
@@ -1290,27 +1363,25 @@ impl FinancialCalendarApp {
             main_col = main_col.push(log_pane);
         }
 
-        let base: Element<'_, Message> = container(main_col)
-            .padding(22)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(ThemeTokens::SURFACE)),
-                ..Default::default()
-            })
-            .into();
-
+        let mut layers = vec![
+            container(main_col)
+                .padding(22)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ];
         if self.show_settings {
-            stack![base, self.view_settings_modal()].into()
-        } else {
-            base
+            layers.push(self.view_settings_modal());
         }
+        window_root(stack(layers)).into()
     }
 
     fn view_table_card(&self) -> Element<'_, Message> {
         let cols = &self.view.columns;
         let col_widths: Vec<f32> = cols.iter().map(|&c| column_width(c)).collect();
         let table_w: f32 = col_widths.iter().sum();
+        let card_inner_w = (self.window_size.width - 64.0).max(0.0);
+        let content_w = table_w.max(card_inner_w);
 
         // Header row (height 42px, NeuHeaderDelegate — exact widths matching CalendarTableModel.columnWidth)
         let mut header_row = Row::new().height(Length::Fixed(42.0));
@@ -1337,6 +1408,7 @@ impl FinancialCalendarApp {
             let cell_content = container(
                 text(label)
                     .size(13)
+                    .line_height(LH_13)
                     .color(label_color)
                     .wrapping(text::Wrapping::None),
             )
@@ -1356,6 +1428,7 @@ impl FinancialCalendarApp {
             )
             .radius(ThemeTokens::CONTROL_RADIUS)
             .focused(is_focused)
+            .interactive(!is_pressed)
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -1372,15 +1445,19 @@ impl FinancialCalendarApp {
 
             let tipped = tooltip(
                 interactive,
-                container(text("Ordina · Alt+← / Alt+→ sposta la colonna").size(11))
-                    .padding([5, 8])
-                    .style(styles::tooltip_box),
+                container(
+                    text("Ordina · Alt+← / Alt+→ sposta la colonna")
+                        .size(11)
+                        .line_height(LH_11),
+                )
+                .padding([5, 8])
+                .style(styles::tooltip_box),
                 tooltip::Position::Bottom,
             );
             header_row = header_row.push(tipped);
         }
 
-        // Body rows (height 48px each)
+        // Body rows (height 48px each, separated by 10px gap below header matching Main.qml:376-380)
         let body: Element<'_, Message> = if self.view.rows.is_empty() {
             let any_refreshing = self.view.sources.iter().any(|s| s.refreshing);
             let empty_msg = if any_refreshing {
@@ -1388,14 +1465,19 @@ impl FinancialCalendarApp {
             } else {
                 "Nessun evento per questi filtri"
             };
-            container(text(empty_msg).size(13).color(ThemeTokens::MUTED))
-                .width(Length::Fixed(table_w))
-                .height(Length::Fill)
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center)
-                .into()
+            container(
+                text(empty_msg)
+                    .size(13)
+                    .line_height(LH_13)
+                    .color(ThemeTokens::MUTED),
+            )
+            .width(Length::Fixed(content_w))
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
         } else {
-            let mut rows_col = Column::new().width(Length::Fixed(table_w));
+            let mut rows_col = Column::new().width(Length::Fixed(content_w));
             for (row_idx, row_data) in self.view.rows.iter().enumerate() {
                 let is_selected = self.selected_row == Some(row_idx);
                 let is_next_high = row_data.next_high;
@@ -1430,6 +1512,7 @@ impl FinancialCalendarApp {
                         r = r.push(
                             text(display)
                                 .size(12)
+                                .line_height(LH_12)
                                 .color(txt_color)
                                 .wrapping(text::Wrapping::None),
                         );
@@ -1447,21 +1530,26 @@ impl FinancialCalendarApp {
                                 row_data.countdown, row_data.duplicate_group
                             )
                         };
+                        let name_elided = elide_right(display, (w - 20.0).max(20.0), 6.7);
                         column![
-                            text(display)
+                            text(name_elided)
                                 .size(12)
+                                .line_height(LH_12)
                                 .color(txt_color)
                                 .wrapping(text::Wrapping::None),
                             text(sub)
                                 .size(10)
+                                .line_height(LH_10)
                                 .color(ThemeTokens::MUTED)
                                 .wrapping(text::Wrapping::None),
                         ]
-                        .spacing(1)
+                        .spacing(0)
                         .into()
                     } else {
-                        text(display)
+                        let text_elided = elide_right(display, (w - 20.0).max(20.0), 6.7);
+                        text(text_elided)
                             .size(12)
+                            .line_height(LH_12)
                             .color(txt_color)
                             .wrapping(text::Wrapping::None)
                             .into()
@@ -1479,14 +1567,21 @@ impl FinancialCalendarApp {
 
                 // Exact 1px top (selected) + 1px bottom border (nextHigh -> accent, selected -> insetLight, else divider)
                 let top_line: Element<'_, Message> = if is_selected {
-                    container(Space::new(Length::Fill, Length::Fixed(1.0)))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(ThemeTokens::INSET_DARK)),
-                            ..Default::default()
-                        })
-                        .into()
+                    container(
+                        Space::new()
+                            .width(Length::Fixed(table_w))
+                            .height(Length::Fixed(1.0)),
+                    )
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(ThemeTokens::INSET_DARK)),
+                        ..Default::default()
+                    })
+                    .into()
                 } else {
-                    Space::new(Length::Fill, Length::Fixed(1.0)).into()
+                    Space::new()
+                        .width(Length::Fixed(table_w))
+                        .height(Length::Fixed(1.0))
+                        .into()
                 };
 
                 let bottom_color = if is_next_high {
@@ -1496,13 +1591,15 @@ impl FinancialCalendarApp {
                 } else {
                     ThemeTokens::DIVIDER
                 };
-                let bottom_line =
-                    container(Space::new(Length::Fill, Length::Fixed(1.0))).style(move |_| {
-                        container::Style {
-                            background: Some(Background::Color(bottom_color)),
-                            ..Default::default()
-                        }
-                    });
+                let bottom_line = container(
+                    Space::new()
+                        .width(Length::Fixed(table_w))
+                        .height(Length::Fixed(1.0)),
+                )
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bottom_color)),
+                    ..Default::default()
+                });
 
                 let row_widget = mouse_area(
                     container(column![top_line, cells, bottom_line])
@@ -1518,27 +1615,46 @@ impl FinancialCalendarApp {
                 rows_col = rows_col.push(row_widget);
             }
 
-            scrollable(rows_col)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(6).scroller_width(6),
-                ))
-                .style(styles::neu_scrollbar)
-                .width(Length::Fixed(table_w))
-                .height(Length::Fill)
-                .into()
+            Scrollable::with_direction(
+                rows_col,
+                scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .scroller_width(6)
+                        .margin(0),
+                ),
+            )
+            .style(styles::neu_scrollbar)
+            .width(Length::Fixed(content_w))
+            .height(Length::Fill)
+            .into()
         };
 
-        let table_inner = column![header_row, body]
-            .width(Length::Fixed(table_w))
-            .height(Length::Fill);
+        let clipped_header = container(header_row)
+            .width(Length::Fixed(content_w))
+            .height(Length::Fixed(42.0))
+            .clip(true);
 
-        let h_scroll = scrollable(table_inner)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(6).scroller_width(6),
-            ))
-            .style(styles::neu_scrollbar)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let table_inner = column![
+            clipped_header,
+            Space::new().height(Length::Fixed(10.0)),
+            body
+        ]
+        .width(Length::Fixed(content_w))
+        .height(Length::Fill);
+
+        let h_scroll = Scrollable::with_direction(
+            table_inner,
+            scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(0),
+            ),
+        )
+        .style(styles::neu_scrollbar)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         neu_raised_strong(
             container(h_scroll)
@@ -1557,8 +1673,14 @@ impl FinancialCalendarApp {
             text_input("Fuso orario", &self.settings_tz_draft)
                 .on_input(Message::SettingsTzChanged)
                 .on_submit(Message::SettingsTzCommit)
-                .padding([10, 14])
+                .padding(Padding {
+                    top: 11.0,
+                    right: 14.0,
+                    bottom: 11.0,
+                    left: 14.0,
+                })
                 .size(13)
+                .line_height(LH_13)
                 .style(styles::neu_text_input)
                 .width(Length::Fill),
         )
@@ -1570,8 +1692,14 @@ impl FinancialCalendarApp {
             text_input("AAAA-MM-GG", &self.settings_date_draft)
                 .on_input(Message::SettingsDateChanged)
                 .on_submit(Message::SettingsDateCommit)
-                .padding([10, 14])
+                .padding(Padding {
+                    top: 11.0,
+                    right: 14.0,
+                    bottom: 11.0,
+                    left: 14.0,
+                })
                 .size(13)
+                .line_height(LH_13)
                 .style(styles::neu_text_input)
                 .width(Length::Fill),
         )
@@ -1580,50 +1708,40 @@ impl FinancialCalendarApp {
         .height(Length::Fixed(40.0));
 
         let auto_opts: Vec<u32> = AUTO_REFRESH_OPTIONS.to_vec();
-        let auto_picker = neu_raised_soft(
-            pick_list(
-                auto_opts,
-                Some(self.settings.data.auto_refresh_minutes),
-                Message::SetAutoRefresh,
-            )
-            .width(Length::Fixed(100.0))
-            .padding([10, 14])
-            .text_size(13)
-            .style(styles::neu_pick_list)
-            .menu_style(styles::neu_pick_list_menu),
-        )
-        .radius(ThemeTokens::CONTROL_RADIUS)
-        .height(Length::Fixed(40.0));
+        let auto_picker = self.neu_combo(
+            auto_opts,
+            Some(self.settings.data.auto_refresh_minutes),
+            126.0,
+            Message::SetAutoRefresh,
+        );
 
         let notif_opts: Vec<u32> = NOTIFICATION_LEAD_OPTIONS.to_vec();
-        let notif_picker = neu_raised_soft(
-            pick_list(
-                notif_opts,
-                Some(self.settings.data.high_notification_minutes),
-                Message::SetNotificationLead,
-            )
-            .width(Length::Fixed(100.0))
-            .padding([10, 14])
-            .text_size(13)
-            .style(styles::neu_pick_list)
-            .menu_style(styles::neu_pick_list_menu),
-        )
-        .radius(ThemeTokens::CONTROL_RADIUS)
-        .height(Length::Fixed(40.0));
+        let notif_picker = self.neu_combo(
+            notif_opts,
+            Some(self.settings.data.high_notification_minutes),
+            126.0,
+            Message::SetNotificationLead,
+        );
 
         let content = column![
-            text("Impostazioni").size(22).color(ThemeTokens::TEXT),
+            text("Impostazioni")
+                .size(22)
+                .line_height(LH_22)
+                .color(ThemeTokens::TEXT),
             text("Fuso orario · local, UTC o Europe/Rome")
                 .size(13)
+                .line_height(LH_13)
                 .color(ThemeTokens::MUTED),
             tz_input,
             text("Data specifica · AAAA-MM-GG (vuoto: tutte)")
                 .size(13)
+                .line_height(LH_13)
                 .color(ThemeTokens::MUTED),
             date_input,
             row![
                 text("Aggiornamento automatico (min)")
                     .size(13)
+                    .line_height(LH_13)
                     .color(ThemeTokens::TEXT)
                     .width(Length::Fill),
                 auto_picker,
@@ -1632,6 +1750,7 @@ impl FinancialCalendarApp {
             row![
                 text("Anticipo notifiche HIGH (min)")
                     .size(13)
+                    .line_height(LH_13)
                     .color(ThemeTokens::TEXT)
                     .width(Length::Fill),
                 notif_picker,
@@ -1639,9 +1758,10 @@ impl FinancialCalendarApp {
             .align_y(Alignment::Center),
             text("0 disattiva · Ctrl+R ForexFactory · Ctrl+F FXStreet")
                 .size(11)
+                .line_height(LH_11)
                 .color(ThemeTokens::MUTED),
             row![
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 self.neu_btn(
                     "Chiudi",
                     40.0,
@@ -1666,13 +1786,26 @@ impl FinancialCalendarApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                    background: Some(Background::Color(MODAL_BACKDROP)),
                     ..Default::default()
                 }),
         )
         .on_press(Message::CloseSettings);
 
         backdrop.into()
+    }
+}
+
+/// Approximate right-elision (`…`) matching QML `Text.ElideRight` for single-line table cells.
+fn elide_right(s: &str, max_width_px: f32, avg_char_px: f32) -> String {
+    let max_chars = (max_width_px / avg_char_px).floor().max(4.0) as usize;
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -1690,29 +1823,32 @@ async fn wait_next_signal(sig: &mut Option<tokio::signal::unix::Signal>) {
 }
 
 fn posix_signal_stream() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(2, |mut output| async move {
-        use iced::futures::SinkExt as _;
-        use tokio::signal::unix::{SignalKind, signal};
+    iced::stream::channel(
+        2,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            use iced::futures::SinkExt as _;
+            use tokio::signal::unix::{SignalKind, signal};
 
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
 
-        // First signal: request graceful shutdown (cancel HTTP, save geometry, exit cleanly).
-        tokio::select! {
-            _ = wait_next_signal(&mut sigterm) => {
-                let _ = output.send(Message::SignalQuit).await;
+            // First signal: request graceful shutdown (cancel HTTP, save geometry, exit cleanly).
+            tokio::select! {
+                _ = wait_next_signal(&mut sigterm) => {
+                    let _ = output.send(Message::SignalQuit).await;
+                }
+                _ = wait_next_signal(&mut sigint) => {
+                    let _ = output.send(Message::SignalQuit).await;
+                }
             }
-            _ = wait_next_signal(&mut sigint) => {
-                let _ = output.send(Message::SignalQuit).await;
-            }
-        }
 
-        // Second signal: force immediate termination if shutdown hangs (parity with Python restore_previous_signals).
-        tokio::select! {
-            _ = wait_next_signal(&mut sigterm) => std::process::exit(143),
-            _ = wait_next_signal(&mut sigint) => std::process::exit(130),
-        }
-    })
+            // Second signal: force immediate termination if shutdown hangs (parity with Python restore_previous_signals).
+            tokio::select! {
+                _ = wait_next_signal(&mut sigterm) => std::process::exit(143),
+                _ = wait_next_signal(&mut sigint) => std::process::exit(130),
+            }
+        },
+    )
 }
 
 #[allow(dead_code)]
