@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use suite_dbus::{DesktopNotifier, save_file_dialog};
 use suite_platform::{LogBuffer, XdgPaths};
 use suite_ui::theme::ThemeTokens;
+use suite_ui::window_root;
 use tokio_util::sync::CancellationToken;
 
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
@@ -1097,7 +1098,8 @@ impl FinancialCalendarApp {
     pub fn view(&self) -> Element<'_, Message> {
         // 1. Header bar (Main.qml:31-43, exact 53px height = 32 + 4 + 17, spacing 5)
         let title_font = Font {
-            weight: iced::font::Weight::Semibold,
+            // Noto Sans SemiBold is not installed everywhere, and would fall back to Bold.
+            weight: iced::font::Weight::Medium,
             ..Font::with_name(ThemeTokens::FONT_NAME)
         };
         let title_col = column![
@@ -1115,7 +1117,7 @@ impl FinancialCalendarApp {
 
         let header_bar = row![
             title_col,
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             self.neu_btn(
                 "Aggiorna tutto",
                 40.0,
@@ -1361,21 +1363,17 @@ impl FinancialCalendarApp {
             main_col = main_col.push(log_pane);
         }
 
-        let base: Element<'_, Message> = container(main_col)
-            .padding(22)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(ThemeTokens::SURFACE)),
-                ..Default::default()
-            })
-            .into();
-
+        let mut layers = vec![
+            container(main_col)
+                .padding(22)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ];
         if self.show_settings {
-            stack![base, self.view_settings_modal()].into()
-        } else {
-            base
+            layers.push(self.view_settings_modal());
         }
+        window_root(stack(layers)).into()
     }
 
     fn view_table_card(&self) -> Element<'_, Message> {
@@ -1569,14 +1567,21 @@ impl FinancialCalendarApp {
 
                 // Exact 1px top (selected) + 1px bottom border (nextHigh -> accent, selected -> insetLight, else divider)
                 let top_line: Element<'_, Message> = if is_selected {
-                    container(Space::new(Length::Fixed(table_w), Length::Fixed(1.0)))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(ThemeTokens::INSET_DARK)),
-                            ..Default::default()
-                        })
-                        .into()
+                    container(
+                        Space::new()
+                            .width(Length::Fixed(table_w))
+                            .height(Length::Fixed(1.0)),
+                    )
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(ThemeTokens::INSET_DARK)),
+                        ..Default::default()
+                    })
+                    .into()
                 } else {
-                    Space::new(Length::Fixed(table_w), Length::Fixed(1.0)).into()
+                    Space::new()
+                        .width(Length::Fixed(table_w))
+                        .height(Length::Fixed(1.0))
+                        .into()
                 };
 
                 let bottom_color = if is_next_high {
@@ -1586,11 +1591,15 @@ impl FinancialCalendarApp {
                 } else {
                     ThemeTokens::DIVIDER
                 };
-                let bottom_line = container(Space::new(Length::Fixed(table_w), Length::Fixed(1.0)))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(bottom_color)),
-                        ..Default::default()
-                    });
+                let bottom_line = container(
+                    Space::new()
+                        .width(Length::Fixed(table_w))
+                        .height(Length::Fixed(1.0)),
+                )
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bottom_color)),
+                    ..Default::default()
+                });
 
                 let row_widget = mouse_area(
                     container(column![top_line, cells, bottom_line])
@@ -1628,7 +1637,7 @@ impl FinancialCalendarApp {
 
         let table_inner = column![
             clipped_header,
-            Space::with_height(Length::Fixed(10.0)),
+            Space::new().height(Length::Fixed(10.0)),
             body
         ]
         .width(Length::Fixed(content_w))
@@ -1752,7 +1761,7 @@ impl FinancialCalendarApp {
                 .line_height(LH_11)
                 .color(ThemeTokens::MUTED),
             row![
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 self.neu_btn(
                     "Chiudi",
                     40.0,
@@ -1814,29 +1823,32 @@ async fn wait_next_signal(sig: &mut Option<tokio::signal::unix::Signal>) {
 }
 
 fn posix_signal_stream() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(2, |mut output| async move {
-        use iced::futures::SinkExt as _;
-        use tokio::signal::unix::{SignalKind, signal};
+    iced::stream::channel(
+        2,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            use iced::futures::SinkExt as _;
+            use tokio::signal::unix::{SignalKind, signal};
 
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
 
-        // First signal: request graceful shutdown (cancel HTTP, save geometry, exit cleanly).
-        tokio::select! {
-            _ = wait_next_signal(&mut sigterm) => {
-                let _ = output.send(Message::SignalQuit).await;
+            // First signal: request graceful shutdown (cancel HTTP, save geometry, exit cleanly).
+            tokio::select! {
+                _ = wait_next_signal(&mut sigterm) => {
+                    let _ = output.send(Message::SignalQuit).await;
+                }
+                _ = wait_next_signal(&mut sigint) => {
+                    let _ = output.send(Message::SignalQuit).await;
+                }
             }
-            _ = wait_next_signal(&mut sigint) => {
-                let _ = output.send(Message::SignalQuit).await;
-            }
-        }
 
-        // Second signal: force immediate termination if shutdown hangs (parity with Python restore_previous_signals).
-        tokio::select! {
-            _ = wait_next_signal(&mut sigterm) => std::process::exit(143),
-            _ = wait_next_signal(&mut sigint) => std::process::exit(130),
-        }
-    })
+            // Second signal: force immediate termination if shutdown hangs (parity with Python restore_previous_signals).
+            tokio::select! {
+                _ = wait_next_signal(&mut sigterm) => std::process::exit(143),
+                _ = wait_next_signal(&mut sigint) => std::process::exit(130),
+            }
+        },
+    )
 }
 
 #[allow(dead_code)]

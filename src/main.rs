@@ -1,5 +1,5 @@
 //! Financial Calendar — Native Rust Dark Neumorphism desktop application.
-//! Uses `iced` (`tiny-skia`) with bounded thread pools (2 Tokio + 2 Rayon workers)
+//! Uses `iced` (`tiny-skia`) with bounded thread pools (2 Tokio workers)
 //! and system glibc allocator for ultra-low PSS on CachyOS / KDE Plasma Wayland.
 
 use std::path::PathBuf;
@@ -83,14 +83,11 @@ fn run_core_benchmark(root: PathBuf) {
 }
 
 fn main() -> iced::Result {
-    // Bound worker thread pools BEFORE iced/tokio/rayon initialize (prevents 36 idle threads on 18-core CPUs!).
+    // Bound worker thread pools BEFORE iced/tokio initialize (prevents 36 idle threads on 18-core CPUs!).
     // SAFETY: called at the very start of main() before any secondary threads exist.
     unsafe {
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "2");
         }
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             std::env::set_var("MALLOC_ARENA_MAX", "2");
@@ -122,12 +119,18 @@ fn main() -> iced::Result {
     };
 
     iced::application(
-        |_state: &FinancialCalendarApp| AppMeta::DISPLAY_NAME.to_string(),
+        move || {
+            FinancialCalendarApp::new(AppFlags {
+                debug,
+                autostart: !no_autostart,
+            })
+        },
         FinancialCalendarApp::update,
         FinancialCalendarApp::view,
     )
+    .title(AppMeta::DISPLAY_NAME)
     .subscription(FinancialCalendarApp::subscription)
-    .theme(|_| app_theme())
+    .theme(|_: &FinancialCalendarApp| app_theme())
     .font(NOTO_SANS_TTF)
     .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
     .settings(iced::Settings {
@@ -136,10 +139,5 @@ fn main() -> iced::Result {
         ..Default::default()
     })
     .window(window_settings)
-    .run_with(move || {
-        FinancialCalendarApp::new(AppFlags {
-            debug,
-            autostart: !no_autostart,
-        })
-    })
+    .run()
 }

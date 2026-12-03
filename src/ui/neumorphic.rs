@@ -234,7 +234,7 @@ fn rasterize_dual_shadow(
     adv_image::Handle::from_rgba(img_w, img_h, rgba)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct NeuState {
     hovered: bool,
     pressed: bool,
@@ -369,7 +369,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
     }
 
     fn layout(
-        &self,
+        &mut self,
         tree: &mut Tree,
         renderer: &iced::Renderer,
         limits: &layout::Limits,
@@ -381,19 +381,19 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         };
         layout::padded(&limits, self.width, self.height, self.padding, |inner| {
             self.content
-                .as_widget()
+                .as_widget_mut()
                 .layout(&mut tree.children[0], renderer, inner)
         })
     }
 
     fn operate(
-        &self,
+        &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.content.as_widget().operate(
+        self.content.as_widget_mut().operate(
             &mut tree.children[0],
             layout.children().next().unwrap(),
             renderer,
@@ -401,21 +401,22 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         );
     }
 
-    fn on_event(
+    fn update(
         &mut self,
         tree: &mut Tree,
-        event: Event,
+        event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
-    ) -> iced::event::Status {
+    ) {
         if self.interactive && self.opacity > 0.5 {
             let state = tree.state.downcast_mut::<NeuState>();
+            let before = *state;
             let over = cursor.is_over(layout.bounds());
-            match &event {
+            match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                     state.hovered = over;
                 }
@@ -432,8 +433,11 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 }
                 _ => {}
             }
+            if *state != before {
+                shell.request_redraw();
+            }
         }
-        self.content.as_widget_mut().on_event(
+        self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
             layout.children().next().unwrap(),
@@ -442,7 +446,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             clipboard,
             shell,
             viewport,
-        )
+        );
     }
 
     fn mouse_interaction(
@@ -532,10 +536,12 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     handle,
                     filter_method: adv_image::FilterMethod::Linear,
                     rotation: iced::Radians(0.0),
+                    border_radius: 0.0.into(),
                     opacity: self.opacity,
                     snap: false,
                 },
                 shadow_bounds,
+                *viewport,
             );
 
             // Render plate + content in a subsequent layer so tiny-skia draws the opaque
@@ -557,6 +563,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                             radius: self.radius.into(),
                         },
                         shadow: Shadow::default(),
+                        snap: false,
                     },
                     Background::Color(ThemeTokens::SURFACE),
                 );
@@ -588,6 +595,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         radius: r.into(),
                     },
                     shadow: Shadow::default(),
+                    snap: false,
                 },
                 Background::Color(dark),
             );
@@ -607,6 +615,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                             radius: (r - 1.0).max(0.0).into(),
                         },
                         shadow: Shadow::default(),
+                        snap: false,
                     },
                     Background::Color(light),
                 );
@@ -625,6 +634,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                             radius: (r - 2.0).max(0.0).into(),
                         },
                         shadow: Shadow::default(),
+                        snap: false,
                     },
                     Background::Color(ThemeTokens::SURFACE),
                 );
@@ -639,6 +649,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                             radius: r.into(),
                         },
                         shadow: Shadow::default(),
+                        snap: false,
                     },
                     Background::Color(Color::TRANSPARENT),
                 );
@@ -659,14 +670,16 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
-        layout: Layout<'_>,
+        layout: Layout<'b>,
         renderer: &iced::Renderer,
+        viewport: &Rectangle,
         translation: Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout.children().next().unwrap(),
             renderer,
+            viewport,
             translation,
         )
     }

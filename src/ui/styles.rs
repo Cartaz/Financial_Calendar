@@ -24,12 +24,13 @@ pub fn neu_button_inner(
             text_color,
             border: Border::default(),
             shadow: Shadow::default(),
+            snap: false,
         }
     }
 }
 
 pub fn neu_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let focused_or_open = matches!(status, pick_list::Status::Opened);
+    let focused_or_open = matches!(status, pick_list::Status::Opened { .. });
     pick_list::Style {
         text_color: ThemeTokens::TEXT,
         placeholder_color: ThemeTokens::MUTED,
@@ -58,13 +59,14 @@ pub fn neu_pick_list_menu(_theme: &Theme) -> iced::overlay::menu::Style {
         text_color: ThemeTokens::TEXT,
         selected_text_color: ThemeTokens::ACCENT,
         selected_background: Background::Color(ThemeTokens::INSET_DARK),
+        shadow: Shadow::default(),
     }
 }
 
 /// Transparent text input placed inside a `NeuSurface::Inset` wrapper,
 /// showing the 1px `Theme.accent` focus ring matching `NeuTextField.qml:16`.
 pub fn neu_text_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let focused = matches!(status, text_input::Status::Focused);
+    let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border {
@@ -97,6 +99,7 @@ pub fn tooltip_box(_theme: &Theme) -> container::Style {
             radius: 8.0.into(),
         },
         shadow: Shadow::default(),
+        snap: false,
     }
 }
 
@@ -112,17 +115,19 @@ pub fn modal_box(_theme: &Theme) -> container::Style {
             radius: ThemeTokens::PANEL_RADIUS.into(),
         },
         shadow: Shadow::default(),
+        snap: false,
     }
 }
 
 /// Auto-hiding scrollbar matching Qt Quick's `ScrollBar`: invisible until the
 /// user hovers or drags the scrollbar rail itself, so idle tables stay spotless.
-pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+pub fn neu_scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let (v_color, h_color) = match status {
-        scrollable::Status::Active => (Color::TRANSPARENT, Color::TRANSPARENT),
+        scrollable::Status::Active { .. } => (Color::TRANSPARENT, Color::TRANSPARENT),
         scrollable::Status::Hovered {
             is_horizontal_scrollbar_hovered,
             is_vertical_scrollbar_hovered,
+            ..
         } => (
             if is_vertical_scrollbar_hovered {
                 ThemeTokens::MUTED
@@ -138,6 +143,7 @@ pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::
         scrollable::Status::Dragged {
             is_horizontal_scrollbar_dragged,
             is_vertical_scrollbar_dragged,
+            ..
         } => (
             if is_vertical_scrollbar_dragged {
                 ThemeTokens::TEXT
@@ -156,7 +162,7 @@ pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            color,
+            background: Background::Color(color),
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -170,5 +176,6 @@ pub fn neu_scrollbar(_theme: &Theme, status: scrollable::Status) -> scrollable::
         vertical_rail: make_rail(v_color),
         horizontal_rail: make_rail(h_color),
         gap: None,
+        auto_scroll: scrollable::default(theme, status).auto_scroll,
     }
 }
