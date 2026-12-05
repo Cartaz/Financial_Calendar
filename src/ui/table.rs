@@ -320,16 +320,8 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
         let font = Font::with_name(ThemeTokens::FONT_NAME);
 
         renderer.with_layer(layer_bounds, |renderer| {
-            // Paint solid table backdrop once across visible area instead of per-row background quads
-            renderer.fill_quad(
-                Quad {
-                    bounds: visible,
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                },
-                Background::Color(ThemeTokens::SURFACE),
-            );
-
+            // Window clear color is already `ThemeTokens::SURFACE`, so no redundant full-table
+            // background quad is needed here.
             for row_idx in first_row..last_row {
                 let row_data = &self.rows[row_idx];
                 let row_y = bounds.y + (row_idx as f32) * ROW_HEIGHT - scroll_y;

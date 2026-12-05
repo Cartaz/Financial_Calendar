@@ -397,7 +397,56 @@ fn eval_shadow_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams)
     [c, c, c, a]
 }
 
-fn rasterize_region(
+/// Analytical dual Gaussian shadow with the crisp 1px `ThemeTokens::DIVIDER` rounded
+/// border baked into the outer 2px ring (`plate_sd ∈ [-1.5, 0.5]`), leaving the interior
+/// completely transparent so `ThemeTokens::SURFACE` shows through with zero overdraw.
+#[inline]
+fn eval_ring_with_border_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams) -> [u8; 4] {
+    let plate_sd = sd_round_rect(px, py, bx, by, r);
+    if plate_sd <= -1.5 {
+        return [0, 0, 0, 0];
+    }
+    if plate_sd >= 0.5 {
+        return eval_shadow_rgba(px, py, bx, by, r, p);
+    }
+
+    const DIV_C: f32 = 35.0 / 255.0; // ThemeTokens::DIVIDER (#232323)
+    let plate_cov = (0.5 - plate_sd).clamp(0.0, 1.0);
+    let inner_cov = (0.5 - (plate_sd + 1.0)).clamp(0.0, 1.0);
+    let border_cov = (plate_cov - inner_cov).clamp(0.0, 1.0);
+
+    if plate_sd <= -0.5 {
+        // Strictly inside the plate: blend border directly over window's ThemeTokens::SURFACE.
+        let a = (border_cov * 255.0 + 0.5) as u8;
+        if a == 0 {
+            return [0, 0, 0, 0];
+        }
+        return [35, 35, 35, a];
+    }
+
+    // Outer anti-aliased edge (`-0.5 < plate_sd < 0.5`): composite DIVIDER over shadow.
+    let dark_sd = sd_round_rect(px - p.dark_offset.0, py - p.dark_offset.1, bx, by, r);
+    let light_sd = sd_round_rect(px - p.light_offset.0, py - p.light_offset.1, bx, by, r);
+    let a_dark = (p.dark_alpha * shadow_coverage(dark_sd, p.dark_blur)).clamp(0.0, 1.0);
+    let a_light = (p.light_alpha * shadow_coverage(light_sd, p.light_blur)).clamp(0.0, 1.0);
+    let sh_a = a_light + a_dark * (1.0 - a_light);
+    let sh_c = if sh_a > 0.0015 {
+        (a_light / sh_a).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let out_a = plate_cov + sh_a * (1.0 - plate_cov);
+    if out_a <= 0.0015 {
+        return [0, 0, 0, 0];
+    }
+    let out_c = ((DIV_C * plate_cov + sh_c * sh_a * (1.0 - plate_cov)) / out_a).clamp(0.0, 1.0);
+    let c = (out_c * 255.0 + 0.5) as u8;
+    let a = (out_a * 255.0 + 0.5) as u8;
+    [c, c, c, a]
+}
+
+fn rasterize_ring_region(
     ref_w: u32,
     ref_h: u32,
     r: f32,
@@ -418,7 +467,7 @@ fn rasterize_region(
         let row_off = (ry as usize) * (reg_w as usize) * 4;
         for rx in 0..reg_w {
             let px = ((x_start + rx) as f32 + 0.5) - cx;
-            let px_rgba = eval_shadow_rgba(px, py, bx, by, r, p);
+            let px_rgba = eval_ring_with_border_rgba(px, py, bx, by, r, p);
             let idx = row_off + (rx as usize) * 4;
             rgba[idx..idx + 4].copy_from_slice(&px_rgba);
         }
@@ -460,10 +509,10 @@ fn build_ring_corners(r: f32, c: u32, p: ShadowParams) -> RingCorners {
     let right_x0 = full - corner_dim;
     let bot_y0 = full - corner_dim;
 
-    let tl = rasterize_region(ref_dim, ref_dim, r, p, 0, 0, corner_dim, corner_dim);
-    let tr = rasterize_region(ref_dim, ref_dim, r, p, right_x0, 0, corner_dim, corner_dim);
-    let bl = rasterize_region(ref_dim, ref_dim, r, p, 0, bot_y0, corner_dim, corner_dim);
-    let br = rasterize_region(
+    let tl = rasterize_ring_region(ref_dim, ref_dim, r, p, 0, 0, corner_dim, corner_dim);
+    let tr = rasterize_ring_region(ref_dim, ref_dim, r, p, right_x0, 0, corner_dim, corner_dim);
+    let bl = rasterize_ring_region(ref_dim, ref_dim, r, p, 0, bot_y0, corner_dim, corner_dim);
+    let br = rasterize_ring_region(
         ref_dim, ref_dim, r, p, right_x0, bot_y0, corner_dim, corner_dim,
     );
 
@@ -471,32 +520,32 @@ fn build_ring_corners(r: f32, c: u32, p: ShadowParams) -> RingCorners {
     let by = ref_dim as f32 * 0.5;
     let cx = pad as f32 + bx;
     let cy = pad as f32 + by;
-    let strip_thick = (pad + 1) as usize;
+    let strip_thick = (pad + 2) as usize;
 
     let mut top_col = Vec::with_capacity(strip_thick);
     for ry in 0..strip_thick {
         let py = (ry as f32 + 0.5) - cy;
-        top_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+        top_col.push(eval_ring_with_border_rgba(0.0, py, bx, by, r, p));
     }
 
-    let bot_strip_y0 = pad + ref_dim - 1;
+    let bot_strip_y0 = pad + ref_dim - 2;
     let mut bot_col = Vec::with_capacity(strip_thick);
     for ry in 0..strip_thick {
         let py = ((bot_strip_y0 + ry as u32) as f32 + 0.5) - cy;
-        bot_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+        bot_col.push(eval_ring_with_border_rgba(0.0, py, bx, by, r, p));
     }
 
     let mut left_row = Vec::with_capacity(strip_thick);
     for rx in 0..strip_thick {
         let px = (rx as f32 + 0.5) - cx;
-        left_row.push(eval_shadow_rgba(px, 0.0, bx, by, r, p));
+        left_row.push(eval_ring_with_border_rgba(px, 0.0, bx, by, r, p));
     }
 
-    let right_strip_x0 = pad + ref_dim - 1;
+    let right_strip_x0 = pad + ref_dim - 2;
     let mut right_row = Vec::with_capacity(strip_thick);
     for rx in 0..strip_thick {
         let px = ((right_strip_x0 + rx as u32) as f32 + 0.5) - cx;
-        right_row.push(eval_shadow_rgba(px, 0.0, bx, by, r, p));
+        right_row.push(eval_ring_with_border_rgba(px, 0.0, bx, by, r, p));
     }
 
     RingCorners {
@@ -841,10 +890,16 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             let radius_tenths = (self.radius * 10.0).round() as u16;
             let c_inset = corner_inset_for(self.radius, params);
 
-            // Use fixed-count 8-piece border ring (empty interior!) for large panels like the
-            // table card: eliminates 807KB per-rect Bilinear shadow blits under the table AND
-            // bounds resize RAM to ~0.7MB while keeping a constant image count in L[00].
-            if w_px > 240 && h_px > 160 && w_px > c_inset * 2 && h_px > c_inset * 2 {
+            // Use fixed-count 8-piece border ring (empty interior + baked 1px border!) for large
+            // panels like the table card: eliminates both 807KB shadow blits AND 706k-px rounded
+            // plate fill_path + stroke_path + extra clip_mask layer on every table damage rect.
+            if w_px > 240
+                && h_px > 160
+                && w_px > c_inset * 2
+                && h_px > c_inset * 2
+                && !self.focused
+                && self.opacity >= 0.999
+            {
                 let ring = SHADOW_CACHE.with(|cache| {
                     cache
                         .borrow_mut()
@@ -855,7 +910,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 let pad = ring.pad as f32;
                 let cf = ring.corner_inset as f32;
                 let corner_dim = (ring.pad + ring.corner_inset) as f32;
-                let strip_thick = (ring.pad + 1) as f32;
+                let strip_thick = (ring.pad + 2) as f32;
                 let mid_w = (w_px - ring.corner_inset * 2) as f32;
                 let mid_h = (h_px - ring.corner_inset * 2) as f32;
 
@@ -882,9 +937,6 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     );
                 };
 
-                // Isolate the 8 border-ring pieces in a dedicated shadow layer bounded to the
-                // card's shadow halo so height/width changes coalesce into 1 unified damage rect
-                // instead of emitting scattered corner/edge rects in L[00].
                 let shadow_outer = Rectangle {
                     x: x0 - pad,
                     y: y0 - pad,
@@ -929,7 +981,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         renderer,
                         ring.edges.bottom,
                         x0 + cf,
-                        y0 + h_px as f32 - 1.0,
+                        y0 + h_px as f32 - 2.0,
                         mid_w,
                         strip_thick,
                     );
@@ -937,12 +989,23 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     draw_1x(
                         renderer,
                         ring.edges.right,
-                        x0 + w_px as f32 - 1.0,
+                        x0 + w_px as f32 - 2.0,
                         y0 + cf,
                         strip_thick,
                         mid_h,
                     );
                 });
+
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    layout.children().next().unwrap(),
+                    cursor,
+                    viewport,
+                );
+                return;
             } else {
                 let pad = params.pad;
                 let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
@@ -1231,11 +1294,11 @@ mod tests {
         blit(&mut composed, full_w, full_h, &ring.bl, 0, full_h - corner_dim);
         blit(&mut composed, full_w, full_h, &ring.br, full_w - corner_dim, full_h - corner_dim);
         blit(&mut composed, full_w, full_h, &ring.edges.top, corner_dim, 0);
-        blit(&mut composed, full_w, full_h, &ring.edges.bottom, corner_dim, pad + h - 1);
+        blit(&mut composed, full_w, full_h, &ring.edges.bottom, corner_dim, pad + h - 2);
         blit(&mut composed, full_w, full_h, &ring.edges.left, 0, corner_dim);
-        blit(&mut composed, full_w, full_h, &ring.edges.right, pad + w - 1, corner_dim);
+        blit(&mut composed, full_w, full_h, &ring.edges.right, pad + w - 2, corner_dim);
 
-        let reference = rasterize_region(w, h, r, p, 0, 0, full_w, full_h);
+        let reference = rasterize_ring_region(w, h, r, p, 0, 0, full_w, full_h);
         let (_, _, ref_px) = extract_rgba(&reference);
         let max_diff = composed
             .iter()

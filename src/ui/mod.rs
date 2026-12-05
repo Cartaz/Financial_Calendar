@@ -1366,14 +1366,12 @@ impl FinancialCalendarApp {
             main_col = main_col.push(log_pane);
         }
 
+        // Window theme palette already clears every damage rect to `ThemeTokens::SURFACE`,
+        // so omitting a redundant full-screen container background saves 1.12M px overdraw per rect.
         let base: Element<'_, Message> = container(main_col)
             .padding(22)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(ThemeTokens::SURFACE)),
-                ..Default::default()
-            })
             .into();
 
         // Always keep `Stack` as root so toggling the settings modal preserves child[0]'s
