@@ -726,7 +726,6 @@ impl FinancialCalendarApp {
                 let tz_task = self.commit_settings_tz();
                 let date_task = self.commit_settings_date();
                 self.show_settings = false;
-                self.rebuild_view();
                 Task::batch([tz_task, date_task])
             }
             Message::SettingsTzChanged(v) => {
@@ -1371,10 +1370,12 @@ impl FinancialCalendarApp {
             })
             .into();
 
+        // Always keep `Stack` as root so toggling the settings modal preserves child[0]'s
+        // widget Tree instead of destroying/re-shaping all base text layers (6 -> 1 damage rect).
         if self.show_settings {
             stack![base, self.view_settings_modal()].into()
         } else {
-            base
+            stack![base].into()
         }
     }
 
