@@ -78,7 +78,21 @@ impl NeuKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CacheKey {
+struct CornerKey {
+    radius_tenths: u16,
+    kind: NeuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EdgeKey {
+    w: u32,
+    h: u32,
+    radius_tenths: u16,
+    kind: NeuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FullCacheKey {
     w: u32,
     h: u32,
     radius_tenths: u16,
@@ -86,35 +100,78 @@ struct CacheKey {
     parity: u8,
 }
 
+#[derive(Clone)]
+struct RingCorners {
+    corner_inset: u32,
+    pad: u32,
+    tl: adv_image::Handle,
+    tr: adv_image::Handle,
+    bl: adv_image::Handle,
+    br: adv_image::Handle,
+    top_col: Vec<[u8; 4]>,
+    bot_col: Vec<[u8; 4]>,
+    left_row: Vec<[u8; 4]>,
+    right_row: Vec<[u8; 4]>,
+}
+
+#[derive(Clone)]
+struct RingEdges {
+    top: adv_image::Handle,
+    bottom: adv_image::Handle,
+    left: adv_image::Handle,
+    right: adv_image::Handle,
+}
+
+#[derive(Clone)]
+struct RingShadow {
+    corner_inset: u32,
+    pad: u32,
+    tl: adv_image::Handle,
+    tr: adv_image::Handle,
+    bl: adv_image::Handle,
+    br: adv_image::Handle,
+    edges: RingEdges,
+}
+
 struct ShadowCache {
-    map: HashMap<CacheKey, (u64, adv_image::Handle)>,
+    /// Small controls (`<= 240px` or height `<= 160px`): always emit 1 image so `L[00]` indices never shift.
+    /// Bounded to 24 entries (~1-2 MB max even under continuous window resize).
+    full_map: HashMap<FullCacheKey, (u64, adv_image::Handle)>,
+    /// Size-independent corners + 1D edge profiles for large panels (typically 1 entry = ~55 KB).
+    ring_corners: HashMap<CornerKey, RingCorners>,
+    /// 1:1 edge strips for large panels, strictly bounded to 2 entries (~0.7 MB max even under resize).
+    ring_edges: HashMap<EdgeKey, (u64, RingEdges)>,
     tick: u64,
-    max_entries: usize,
+    max_full_entries: usize,
+    max_edge_entries: usize,
 }
 
 impl ShadowCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_full_entries: usize, max_edge_entries: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            full_map: HashMap::new(),
+            ring_corners: HashMap::new(),
+            ring_edges: HashMap::new(),
             tick: 0,
-            max_entries,
+            max_full_entries,
+            max_edge_entries,
         }
     }
 
-    fn get_or_build(&mut self, key: CacheKey, params: ShadowParams) -> adv_image::Handle {
+    fn get_or_build_full(&mut self, key: FullCacheKey, params: ShadowParams) -> adv_image::Handle {
         self.tick = self.tick.wrapping_add(1);
-        if let Some((used, handle)) = self.map.get_mut(&key) {
+        if let Some((used, handle)) = self.full_map.get_mut(&key) {
             *used = self.tick;
             return handle.clone();
         }
-        if self.map.len() >= self.max_entries
+        if self.full_map.len() >= self.max_full_entries
             && let Some(oldest_key) = self
-                .map
+                .full_map
                 .iter()
                 .min_by_key(|(_, (t, _))| *t)
                 .map(|(k, _)| *k)
         {
-            self.map.remove(&oldest_key);
+            self.full_map.remove(&oldest_key);
         }
         let handle = rasterize_dual_shadow(
             key.w,
@@ -123,13 +180,102 @@ impl ShadowCache {
             key.parity,
             params,
         );
-        self.map.insert(key, (self.tick, handle.clone()));
+        self.full_map.insert(key, (self.tick, handle.clone()));
         handle
+    }
+
+    fn get_or_build_ring(
+        &mut self,
+        w: u32,
+        h: u32,
+        radius_tenths: u16,
+        kind: NeuKind,
+        params: ShadowParams,
+    ) -> RingShadow {
+        self.tick = self.tick.wrapping_add(1);
+        let ckey = CornerKey {
+            radius_tenths,
+            kind,
+        };
+        let corners = self.ring_corners.entry(ckey).or_insert_with(|| {
+            let r = radius_tenths as f32 / 10.0;
+            let c = corner_inset_for(r, params);
+            build_ring_corners(r, c, params)
+        });
+        let corner_inset = corners.corner_inset;
+        let pad = corners.pad;
+        let tl = corners.tl.clone();
+        let tr = corners.tr.clone();
+        let bl = corners.bl.clone();
+        let br = corners.br.clone();
+
+        let ekey = EdgeKey {
+            w,
+            h,
+            radius_tenths,
+            kind,
+        };
+        if let Some((used, edges)) = self.ring_edges.get_mut(&ekey) {
+            *used = self.tick;
+            return RingShadow {
+                corner_inset,
+                pad,
+                tl,
+                tr,
+                bl,
+                br,
+                edges: edges.clone(),
+            };
+        }
+        if self.ring_edges.len() >= self.max_edge_entries
+            && let Some(oldest_key) = self
+                .ring_edges
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.ring_edges.remove(&oldest_key);
+        }
+
+        let mid_w = w.saturating_sub(corner_inset * 2).max(1);
+        let mid_h = h.saturating_sub(corner_inset * 2).max(1);
+        let corners_ref = self.ring_corners.get(&ckey).unwrap();
+        let edges = RingEdges {
+            top: build_h_strip(&corners_ref.top_col, mid_w),
+            bottom: build_h_strip(&corners_ref.bot_col, mid_w),
+            left: build_v_strip(&corners_ref.left_row, mid_h),
+            right: build_v_strip(&corners_ref.right_row, mid_h),
+        };
+        self.ring_edges.insert(ekey, (self.tick, edges.clone()));
+
+        RingShadow {
+            corner_inset,
+            pad,
+            tl,
+            tr,
+            bl,
+            br,
+            edges,
+        }
     }
 }
 
 thread_local! {
-    static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(64));
+    static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(24, 2));
+}
+
+#[inline]
+fn corner_inset_for(r: f32, p: ShadowParams) -> u32 {
+    let max_off = p
+        .dark_offset
+        .0
+        .abs()
+        .max(p.dark_offset.1.abs())
+        .max(p.light_offset.0.abs())
+        .max(p.light_offset.1.abs())
+        .ceil() as u32;
+    let r_ceil = r.ceil() as u32;
+    r_ceil.max(max_off + 2) + max_off + 2
 }
 
 #[inline]
@@ -157,6 +303,145 @@ fn shadow_coverage(sd: f32, blur: f32) -> f32 {
     let sigma = (blur * 0.40).max(0.5);
     let x = -sd / (sigma * std::f32::consts::SQRT_2);
     0.5 * (1.0 + erf_approx(x))
+}
+
+#[inline]
+fn eval_shadow_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams) -> [u8; 4] {
+    let plate_sd = sd_round_rect(px, py, bx, by, r);
+    if plate_sd < -1.0 {
+        return [0, 0, 0, 0];
+    }
+    let dark_sd = sd_round_rect(px - p.dark_offset.0, py - p.dark_offset.1, bx, by, r);
+    let light_sd = sd_round_rect(px - p.light_offset.0, py - p.light_offset.1, bx, by, r);
+
+    let a_dark = (p.dark_alpha * shadow_coverage(dark_sd, p.dark_blur)).clamp(0.0, 1.0);
+    let a_light = (p.light_alpha * shadow_coverage(light_sd, p.light_blur)).clamp(0.0, 1.0);
+
+    // Porter-Duff source-over: light (white, a_light) over dark (black, a_dark).
+    let out_a = a_light + a_dark * (1.0 - a_light);
+    if out_a <= 0.0015 {
+        return [0, 0, 0, 0];
+    }
+    let out_rgb = (a_light / out_a).clamp(0.0, 1.0);
+    let c = (out_rgb * 255.0 + 0.5) as u8;
+    let a = (out_a * 255.0 + 0.5) as u8;
+    [c, c, c, a]
+}
+
+fn rasterize_region(
+    ref_w: u32,
+    ref_h: u32,
+    r: f32,
+    p: ShadowParams,
+    x_start: u32,
+    y_start: u32,
+    reg_w: u32,
+    reg_h: u32,
+) -> adv_image::Handle {
+    let pad = p.pad;
+    let bx = ref_w as f32 * 0.5;
+    let by = ref_h as f32 * 0.5;
+    let cx = pad as f32 + bx;
+    let cy = pad as f32 + by;
+    let mut rgba = vec![0u8; (reg_w as usize) * (reg_h as usize) * 4];
+    for ry in 0..reg_h {
+        let py = ((y_start + ry) as f32 + 0.5) - cy;
+        let row_off = (ry as usize) * (reg_w as usize) * 4;
+        for rx in 0..reg_w {
+            let px = ((x_start + rx) as f32 + 0.5) - cx;
+            let px_rgba = eval_shadow_rgba(px, py, bx, by, r, p);
+            let idx = row_off + (rx as usize) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&px_rgba);
+        }
+    }
+    adv_image::Handle::from_rgba(reg_w, reg_h, rgba)
+}
+
+fn build_h_strip(col_rgba: &[[u8; 4]], width: u32) -> adv_image::Handle {
+    let h = col_rgba.len() as u32;
+    let mut rgba = vec![0u8; (width as usize) * (h as usize) * 4];
+    for (y, px) in col_rgba.iter().enumerate() {
+        let row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+        for chunk in row.chunks_exact_mut(4) {
+            chunk.copy_from_slice(px);
+        }
+    }
+    adv_image::Handle::from_rgba(width, h, rgba)
+}
+
+fn build_v_strip(row_rgba: &[[u8; 4]], height: u32) -> adv_image::Handle {
+    let w = row_rgba.len() as u32;
+    let mut single_row = Vec::with_capacity((w as usize) * 4);
+    for px in row_rgba {
+        single_row.extend_from_slice(px);
+    }
+    let mut rgba = vec![0u8; (w as usize) * (height as usize) * 4];
+    for y in 0..(height as usize) {
+        let start = y * single_row.len();
+        rgba[start..start + single_row.len()].copy_from_slice(&single_row);
+    }
+    adv_image::Handle::from_rgba(w, height, rgba)
+}
+
+fn build_ring_corners(r: f32, c: u32, p: ShadowParams) -> RingCorners {
+    let pad = p.pad;
+    let ref_dim = c * 2 + 4;
+    let corner_dim = pad + c;
+    let full = ref_dim + pad * 2;
+    let right_x0 = full - corner_dim;
+    let bot_y0 = full - corner_dim;
+
+    let tl = rasterize_region(ref_dim, ref_dim, r, p, 0, 0, corner_dim, corner_dim);
+    let tr = rasterize_region(ref_dim, ref_dim, r, p, right_x0, 0, corner_dim, corner_dim);
+    let bl = rasterize_region(ref_dim, ref_dim, r, p, 0, bot_y0, corner_dim, corner_dim);
+    let br = rasterize_region(
+        ref_dim, ref_dim, r, p, right_x0, bot_y0, corner_dim, corner_dim,
+    );
+
+    let bx = ref_dim as f32 * 0.5;
+    let by = ref_dim as f32 * 0.5;
+    let cx = pad as f32 + bx;
+    let cy = pad as f32 + by;
+    let strip_thick = (pad + 1) as usize;
+
+    let mut top_col = Vec::with_capacity(strip_thick);
+    for ry in 0..strip_thick {
+        let py = (ry as f32 + 0.5) - cy;
+        top_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+    }
+
+    let bot_strip_y0 = pad + ref_dim - 1;
+    let mut bot_col = Vec::with_capacity(strip_thick);
+    for ry in 0..strip_thick {
+        let py = ((bot_strip_y0 + ry as u32) as f32 + 0.5) - cy;
+        bot_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+    }
+
+    let mut left_row = Vec::with_capacity(strip_thick);
+    for rx in 0..strip_thick {
+        let px = (rx as f32 + 0.5) - cx;
+        left_row.push(eval_shadow_rgba(px, 0.0, bx, by, r, p));
+    }
+
+    let right_strip_x0 = pad + ref_dim - 1;
+    let mut right_row = Vec::with_capacity(strip_thick);
+    for rx in 0..strip_thick {
+        let px = ((right_strip_x0 + rx as u32) as f32 + 0.5) - cx;
+        right_row.push(eval_shadow_rgba(px, 0.0, bx, by, r, p));
+    }
+
+    RingCorners {
+        corner_inset: c,
+        pad,
+        tl,
+        tr,
+        bl,
+        br,
+        top_col,
+        bot_col,
+        left_row,
+        right_row,
+    }
 }
 
 /// Rasterize analytical dual Gaussian shadows matching `RaisedSurface.qml` draw order
@@ -204,30 +489,12 @@ fn rasterize_dual_shadow(
             if skip_row && px.abs() < inner_skip_x {
                 continue;
             }
-            let plate_sd = sd_round_rect(px, py, bx, by, r);
-            if plate_sd < -1.0 {
+            let px_rgba = eval_shadow_rgba(px, py, bx, by, r, p);
+            if px_rgba[3] == 0 {
                 continue;
             }
-
-            let dark_sd = sd_round_rect(px - p.dark_offset.0, py - p.dark_offset.1, bx, by, r);
-            let light_sd = sd_round_rect(px - p.light_offset.0, py - p.light_offset.1, bx, by, r);
-
-            let a_dark = (p.dark_alpha * shadow_coverage(dark_sd, p.dark_blur)).clamp(0.0, 1.0);
-            let a_light = (p.light_alpha * shadow_coverage(light_sd, p.light_blur)).clamp(0.0, 1.0);
-
-            // Porter-Duff source-over: light (white, a_light) over dark (black, a_dark).
-            let out_a = a_light + a_dark * (1.0 - a_light);
-            if out_a <= 0.0015 {
-                continue;
-            }
-            let out_rgb = (a_light / out_a).clamp(0.0, 1.0);
-            let c = (out_rgb * 255.0 + 0.5) as u8;
-            let a = (out_a * 255.0 + 0.5) as u8;
             let idx = row_offset + (x as usize) * 4;
-            rgba[idx] = c;
-            rgba[idx + 1] = c;
-            rgba[idx + 2] = c;
-            rgba[idx + 3] = a;
+            rgba[idx..idx + 4].copy_from_slice(&px_rgba);
         }
     }
 
@@ -498,45 +765,135 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
         if let Some(params) = effective_kind.shadow_params() {
             let w_px = bounds.width.round().max(1.0) as u32;
             let h_px = bounds.height.round().max(1.0) as u32;
-            let pad = params.pad;
-            let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
-            let raw_x = bounds.x.round() as i32 - pad as i32;
-            let raw_y = bounds.y.round() as i32 - pad as i32;
-            let extra_x = if uses_half_scale {
-                raw_x.rem_euclid(2) as u32
+            let radius_tenths = (self.radius * 10.0).round() as u16;
+            let c_inset = corner_inset_for(self.radius, params);
+
+            // Use fixed-count 8-piece border ring (empty interior!) for large panels like the
+            // table card: eliminates 807KB per-rect Bilinear shadow blits under the table AND
+            // bounds resize RAM to ~0.7MB while keeping a constant image count in L[00].
+            if w_px > 240 && h_px > 160 && w_px > c_inset * 2 && h_px > c_inset * 2 {
+                let ring = SHADOW_CACHE.with(|cache| {
+                    cache
+                        .borrow_mut()
+                        .get_or_build_ring(w_px, h_px, radius_tenths, effective_kind, params)
+                });
+                let x0 = bounds.x.round();
+                let y0 = bounds.y.round();
+                let pad = ring.pad as f32;
+                let cf = ring.corner_inset as f32;
+                let corner_dim = (ring.pad + ring.corner_inset) as f32;
+                let strip_thick = (ring.pad + 1) as f32;
+                let mid_w = (w_px - ring.corner_inset * 2) as f32;
+                let mid_h = (h_px - ring.corner_inset * 2) as f32;
+
+                let draw_1x = |renderer: &mut iced::Renderer,
+                               handle: adv_image::Handle,
+                               x: f32,
+                               y: f32,
+                               w: f32,
+                               h: f32| {
+                    renderer.draw_image(
+                        adv_image::Image {
+                            handle,
+                            filter_method: adv_image::FilterMethod::Nearest,
+                            rotation: iced::Radians(0.0),
+                            opacity: self.opacity,
+                            snap: true,
+                        },
+                        Rectangle {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                        },
+                    );
+                };
+
+                draw_1x(renderer, ring.tl, x0 - pad, y0 - pad, corner_dim, corner_dim);
+                draw_1x(
+                    renderer,
+                    ring.tr,
+                    x0 + w_px as f32 - cf,
+                    y0 - pad,
+                    corner_dim,
+                    corner_dim,
+                );
+                draw_1x(
+                    renderer,
+                    ring.bl,
+                    x0 - pad,
+                    y0 + h_px as f32 - cf,
+                    corner_dim,
+                    corner_dim,
+                );
+                draw_1x(
+                    renderer,
+                    ring.br,
+                    x0 + w_px as f32 - cf,
+                    y0 + h_px as f32 - cf,
+                    corner_dim,
+                    corner_dim,
+                );
+                draw_1x(renderer, ring.edges.top, x0 + cf, y0 - pad, mid_w, strip_thick);
+                draw_1x(
+                    renderer,
+                    ring.edges.bottom,
+                    x0 + cf,
+                    y0 + h_px as f32 - 1.0,
+                    mid_w,
+                    strip_thick,
+                );
+                draw_1x(renderer, ring.edges.left, x0 - pad, y0 + cf, strip_thick, mid_h);
+                draw_1x(
+                    renderer,
+                    ring.edges.right,
+                    x0 + w_px as f32 - 1.0,
+                    y0 + cf,
+                    strip_thick,
+                    mid_h,
+                );
             } else {
-                0
-            };
-            let extra_y = if uses_half_scale {
-                raw_y.rem_euclid(2) as u32
-            } else {
-                0
-            };
-            let parity = (extra_x as u8) | ((extra_y as u8) << 1);
-            let key = CacheKey {
-                w: w_px,
-                h: h_px,
-                radius_tenths: (self.radius * 10.0).round() as u16,
-                kind: effective_kind,
-                parity,
-            };
-            let handle = SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build(key, params));
-            let shadow_bounds = Rectangle {
-                x: (raw_x - extra_x as i32) as f32,
-                y: (raw_y - extra_y as i32) as f32,
-                width: (w_px + pad * 2 + extra_x) as f32,
-                height: (h_px + pad * 2 + extra_y) as f32,
-            };
-            renderer.draw_image(
-                adv_image::Image {
-                    handle,
-                    filter_method: adv_image::FilterMethod::Linear,
-                    rotation: iced::Radians(0.0),
-                    opacity: self.opacity,
-                    snap: false,
-                },
-                shadow_bounds,
-            );
+                let pad = params.pad;
+                let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
+                let raw_x = bounds.x.round() as i32 - pad as i32;
+                let raw_y = bounds.y.round() as i32 - pad as i32;
+                let extra_x = if uses_half_scale {
+                    raw_x.rem_euclid(2) as u32
+                } else {
+                    0
+                };
+                let extra_y = if uses_half_scale {
+                    raw_y.rem_euclid(2) as u32
+                } else {
+                    0
+                };
+                let parity = (extra_x as u8) | ((extra_y as u8) << 1);
+                let key = FullCacheKey {
+                    w: w_px,
+                    h: h_px,
+                    radius_tenths,
+                    kind: effective_kind,
+                    parity,
+                };
+                let handle =
+                    SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params));
+                let shadow_bounds = Rectangle {
+                    x: (raw_x - extra_x as i32) as f32,
+                    y: (raw_y - extra_y as i32) as f32,
+                    width: (w_px + pad * 2 + extra_x) as f32,
+                    height: (h_px + pad * 2 + extra_y) as f32,
+                };
+                renderer.draw_image(
+                    adv_image::Image {
+                        handle,
+                        filter_method: adv_image::FilterMethod::Linear,
+                        rotation: iced::Radians(0.0),
+                        opacity: self.opacity,
+                        snap: false,
+                    },
+                    shadow_bounds,
+                );
+            }
 
             // Render plate + content in a subsequent layer so tiny-skia draws the opaque
             // plate and crisp 1px `#232323` border STRICTLY ON TOP of the shadow image
@@ -675,5 +1032,71 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
 impl<'a, Message: 'a> From<NeuSurface<'a, Message>> for Element<'a, Message> {
     fn from(surface: NeuSurface<'a, Message>) -> Self {
         Self::new(surface)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_rgba(handle: &adv_image::Handle) -> (u32, u32, &[u8]) {
+        match handle {
+            adv_image::Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } => (*width, *height, pixels.as_ref()),
+            _ => panic!("expected Rgba handle"),
+        }
+    }
+
+    fn blit(dst: &mut [u8], dst_w: u32, dst_h: u32, handle: &adv_image::Handle, ox: u32, oy: u32) {
+        let (sw, sh, src) = extract_rgba(handle);
+        for y in 0..sh {
+            assert!(oy + y < dst_h);
+            for x in 0..sw {
+                assert!(ox + x < dst_w);
+                let si = ((y * sw + x) * 4) as usize;
+                let di = (((oy + y) * dst_w + (ox + x)) * 4) as usize;
+                assert_eq!(&dst[di..di + 4], &[0, 0, 0, 0], "overlap at ({}, {})", ox + x, oy + y);
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn ring_shadow_8piece_is_pixel_exact_with_analytical_sdf() {
+        let w = 300u32;
+        let h = 200u32;
+        let r = ThemeTokens::CARD_RADIUS;
+        let p = NeuKind::RaisedStrong.shadow_params().unwrap();
+        let pad = p.pad;
+        let mut cache = ShadowCache::new(24, 2);
+        let ring = cache.get_or_build_ring(w, h, (r * 10.0) as u16, NeuKind::RaisedStrong, p);
+
+        let full_w = w + pad * 2;
+        let full_h = h + pad * 2;
+        let mut composed = vec![0u8; (full_w * full_h * 4) as usize];
+        let corner_dim = pad + ring.corner_inset;
+
+        blit(&mut composed, full_w, full_h, &ring.tl, 0, 0);
+        blit(&mut composed, full_w, full_h, &ring.tr, full_w - corner_dim, 0);
+        blit(&mut composed, full_w, full_h, &ring.bl, 0, full_h - corner_dim);
+        blit(&mut composed, full_w, full_h, &ring.br, full_w - corner_dim, full_h - corner_dim);
+        blit(&mut composed, full_w, full_h, &ring.edges.top, corner_dim, 0);
+        blit(&mut composed, full_w, full_h, &ring.edges.bottom, corner_dim, pad + h - 1);
+        blit(&mut composed, full_w, full_h, &ring.edges.left, 0, corner_dim);
+        blit(&mut composed, full_w, full_h, &ring.edges.right, pad + w - 1, corner_dim);
+
+        let reference = rasterize_region(w, h, r, p, 0, 0, full_w, full_h);
+        let (_, _, ref_px) = extract_rgba(&reference);
+        let max_diff = composed
+            .iter()
+            .zip(ref_px.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "8-piece ring shadow differed by {max_diff}/255");
     }
 }
