@@ -141,6 +141,8 @@ struct ShadowCache {
     ring_corners: HashMap<CornerKey, RingCorners>,
     /// 1:1 edge strips for large panels, strictly bounded to 2 entries (~0.7 MB max even under resize).
     ring_edges: HashMap<EdgeKey, (u64, RingEdges)>,
+    /// 4-byte transparent placeholder keeping parent-layer image indices invariant across Raised <-> Inset toggles.
+    transparent_1x1: adv_image::Handle,
     tick: u64,
     max_full_entries: usize,
     max_edge_entries: usize,
@@ -152,6 +154,7 @@ impl ShadowCache {
             full_map: HashMap::new(),
             ring_corners: HashMap::new(),
             ring_edges: HashMap::new(),
+            transparent_1x1: adv_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
             tick: 0,
             max_full_entries,
             max_edge_entries,
@@ -519,6 +522,7 @@ pub struct NeuSurface<'a, Message> {
     opacity: f32,
     focused: bool,
     interactive: bool,
+    stable_slot: bool,
 }
 
 impl<'a, Message> NeuSurface<'a, Message> {
@@ -540,6 +544,7 @@ impl<'a, Message> NeuSurface<'a, Message> {
             opacity: 1.0,
             focused: false,
             interactive: false,
+            stable_slot: true,
         }
     }
 
@@ -598,7 +603,9 @@ pub fn neu_raised_soft<'a, Message>(
 }
 
 pub fn neu_inset<'a, Message>(content: impl Into<Element<'a, Message>>) -> NeuSurface<'a, Message> {
-    NeuSurface::new(content, NeuKind::Inset)
+    let mut s = NeuSurface::new(content, NeuKind::Inset);
+    s.stable_slot = false;
+    s
 }
 
 fn snap_bounds(bounds: Rectangle) -> Rectangle {
@@ -895,16 +902,28 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 );
             }
 
-            // Render plate + content in a subsequent layer so tiny-skia draws the opaque
-            // plate and crisp 1px `#232323` border STRICTLY ON TOP of the shadow image
-            // (within one layer, tiny-skia renders all quads before all images).
+            // Render plate + content in a subsequent layer scoped strictly to this surface's
+            // bounds so tiny-skia skips `adjust_clip_mask` (1.12MB clear) for every unrelated
+            // damage rect while still drawing the plate STRICTLY ON TOP of the shadow image.
             let mut border_color = if self.focused {
                 ThemeTokens::ACCENT
             } else {
                 ThemeTokens::DIVIDER
             };
             border_color.a *= self.opacity;
-            renderer.with_layer(*viewport, |renderer| {
+            let expanded = Rectangle {
+                x: bounds.x - 1.0,
+                y: bounds.y - 1.0,
+                width: bounds.width + 2.0,
+                height: bounds.height + 2.0,
+            };
+            let layer_bounds = expanded.intersection(viewport).unwrap_or(Rectangle {
+                x: -10.0,
+                y: -10.0,
+                width: 1.0,
+                height: 1.0,
+            });
+            renderer.with_layer(layer_bounds, |renderer| {
                 renderer.fill_quad(
                     Quad {
                         bounds,
@@ -929,88 +948,125 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             });
             return;
         } else {
-            // Exact 3-layer inset bevel from InsetSurface.qml
-            let r = self.radius;
-            let mut dark = ThemeTokens::INSET_DARK;
-            dark.a *= self.opacity;
-            let mut light = ThemeTokens::INSET_LIGHT;
-            light.a *= self.opacity;
+            let draw_inset = |renderer: &mut iced::Renderer| {
+                // Exact 3-layer inset bevel from InsetSurface.qml
+                let r = self.radius;
+                let mut dark = ThemeTokens::INSET_DARK;
+                dark.a *= self.opacity;
+                let mut light = ThemeTokens::INSET_LIGHT;
+                light.a *= self.opacity;
 
-            renderer.fill_quad(
-                Quad {
-                    bounds,
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: r.into(),
-                    },
-                    shadow: Shadow::default(),
-                },
-                Background::Color(dark),
-            );
-            if bounds.width > 4.0 && bounds.height > 4.0 {
-                let mid = Rectangle {
-                    x: bounds.x + 2.0,
-                    y: bounds.y + 2.0,
-                    width: bounds.width - 2.0,
-                    height: bounds.height - 2.0,
-                };
-                renderer.fill_quad(
-                    Quad {
-                        bounds: mid,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: (r - 1.0).max(0.0).into(),
-                        },
-                        shadow: Shadow::default(),
-                    },
-                    Background::Color(light),
-                );
-                let inner = Rectangle {
-                    x: bounds.x + 3.0,
-                    y: bounds.y + 3.0,
-                    width: (bounds.width - 4.0).max(0.0),
-                    height: (bounds.height - 4.0).max(0.0),
-                };
-                renderer.fill_quad(
-                    Quad {
-                        bounds: inner,
-                        border: Border {
-                            color: Color::TRANSPARENT,
-                            width: 0.0,
-                            radius: (r - 2.0).max(0.0).into(),
-                        },
-                        shadow: Shadow::default(),
-                    },
-                    Background::Color(ThemeTokens::SURFACE),
-                );
-            }
-            if self.focused {
                 renderer.fill_quad(
                     Quad {
                         bounds,
                         border: Border {
-                            color: ThemeTokens::ACCENT,
-                            width: 1.0,
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
                             radius: r.into(),
                         },
                         shadow: Shadow::default(),
                     },
-                    Background::Color(Color::TRANSPARENT),
+                    Background::Color(dark),
                 );
+                if bounds.width > 4.0 && bounds.height > 4.0 {
+                    let mid = Rectangle {
+                        x: bounds.x + 2.0,
+                        y: bounds.y + 2.0,
+                        width: bounds.width - 2.0,
+                        height: bounds.height - 2.0,
+                    };
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: mid,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: (r - 1.0).max(0.0).into(),
+                            },
+                            shadow: Shadow::default(),
+                        },
+                        Background::Color(light),
+                    );
+                    let inner = Rectangle {
+                        x: bounds.x + 3.0,
+                        y: bounds.y + 3.0,
+                        width: (bounds.width - 4.0).max(0.0),
+                        height: (bounds.height - 4.0).max(0.0),
+                    };
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: inner,
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: (r - 2.0).max(0.0).into(),
+                            },
+                            shadow: Shadow::default(),
+                        },
+                        Background::Color(ThemeTokens::SURFACE),
+                    );
+                }
+                if self.focused {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds,
+                            border: Border {
+                                color: ThemeTokens::ACCENT,
+                                width: 1.0,
+                                radius: r.into(),
+                            },
+                            shadow: Shadow::default(),
+                        },
+                        Background::Color(Color::TRANSPARENT),
+                    );
+                }
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    layout.children().next().unwrap(),
+                    cursor,
+                    viewport,
+                );
+            };
+
+            if self.stable_slot {
+                // Keep parent-layer image index and subsequent layer indices invariant when
+                // toggleable controls switch between RaisedSoft and Inset (e.g. Log, Source tabs).
+                let placeholder = SHADOW_CACHE.with(|cache| cache.borrow().transparent_1x1.clone());
+                renderer.draw_image(
+                    adv_image::Image {
+                        handle: placeholder,
+                        filter_method: adv_image::FilterMethod::Nearest,
+                        rotation: iced::Radians(0.0),
+                        opacity: 1.0,
+                        snap: true,
+                    },
+                    Rectangle {
+                        x: bounds.x.round(),
+                        y: bounds.y.round(),
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                );
+                let expanded = Rectangle {
+                    x: bounds.x - 1.0,
+                    y: bounds.y - 1.0,
+                    width: bounds.width + 2.0,
+                    height: bounds.height + 2.0,
+                };
+                let layer_bounds = expanded.intersection(viewport).unwrap_or(Rectangle {
+                    x: -10.0,
+                    y: -10.0,
+                    width: 1.0,
+                    height: 1.0,
+                });
+                renderer.with_layer(layer_bounds, draw_inset);
+            } else {
+                draw_inset(renderer);
             }
         }
-
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout.children().next().unwrap(),
-            cursor,
-            viewport,
-        );
     }
 
     fn overlay<'b>(
