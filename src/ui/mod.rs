@@ -10,11 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iced::advanced::image as adv_image;
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Container, Row, Scrollable, Space, button, column, container, mouse_area, opaque,
-    pick_list, row, scrollable, stack, svg, text, text_input, tooltip,
+    Container, Row, Scrollable, Space, button, column, container, image as ui_image, mouse_area,
+    opaque, pick_list, row, scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Point, Size,
@@ -33,9 +34,6 @@ use self::log_view::VirtualLogView;
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::table::VirtualTable;
 
-/// Crisp 7x4 chevron SVG matching `NeuComboBox.qml`'s `"⌄"` indicator in `Theme.muted` (`#878787`).
-const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 4"><path d="M0.7 0.7 L3.5 3.2 L6.3 0.7" fill="none" stroke="#878787" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-
 /// Exact Qt `QFontMetrics` integer line heights for Noto Sans so every row, header,
 /// control, and modal lands on exact integer pixel coordinates matching `Main.qml`.
 const LH_23: text::LineHeight = text::LineHeight::Absolute(Pixels(32.0));
@@ -50,8 +48,8 @@ const MODAL_BACKDROP: Color = Color::from_rgba(40.0 / 255.0, 40.0 / 255.0, 42.0 
 use crate::core::cache::CalendarCache;
 use crate::core::calendar_view::{CalendarView, SourceState, ViewRow, build_calendar_view};
 use crate::core::constants::{
-    AUTO_REFRESH_OPTIONS, AppMeta, IMPACT_FILTER_OPTIONS, NOTIFICATION_LEAD_OPTIONS, REGIONS,
-    column_width, columns_for, flag_svg_bytes,
+    AUTO_REFRESH_OPTIONS, AppMeta, CHEVRON_RGBA_7X4, IMPACT_FILTER_OPTIONS,
+    NOTIFICATION_LEAD_OPTIONS, REGIONS, column_width, columns_for, flag_rgba_22x16,
 };
 use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
@@ -183,8 +181,8 @@ pub struct FinancialCalendarApp {
     shutting_down: bool,
 
     // Embedded SVG handles cache (zero per-frame re-parsing)
-    flag_handles: HashMap<&'static str, svg::Handle>,
-    chevron_handle: svg::Handle,
+    flag_handles: HashMap<&'static str, adv_image::Handle>,
+    chevron_handle: adv_image::Handle,
     #[allow(dead_code)]
     started_at: Instant,
 }
@@ -313,13 +311,13 @@ impl FinancialCalendarApp {
                     "TRY", "RUB", "THB", "MYR", "IDN", "PHP", "INR", "ILS", "SAR", "AED", "ARS",
                     "CLP", "COP", "EGP", "QAR", "RON",
                 ] {
-                    if let Some(bytes) = flag_svg_bytes(code) {
-                        map.insert(code, svg::Handle::from_memory(bytes));
+                    if let Some(bytes) = flag_rgba_22x16(code) {
+                        map.insert(code, adv_image::Handle::from_rgba(22, 16, bytes));
                     }
                 }
                 map
             },
-            chevron_handle: svg::Handle::from_memory(CHEVRON_SVG),
+            chevron_handle: adv_image::Handle::from_rgba(7, 4, CHEVRON_RGBA_7X4),
             started_at: Instant::now(),
         };
 
@@ -1101,7 +1099,8 @@ impl FinancialCalendarApp {
             .menu_style(styles::neu_pick_list_menu);
 
         let chevron_overlay = container(
-            svg(self.chevron_handle.clone())
+            ui_image(self.chevron_handle.clone())
+                .filter_method(adv_image::FilterMethod::Nearest)
                 .width(Length::Fixed(7.0))
                 .height(Length::Fixed(4.0)),
         )

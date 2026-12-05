@@ -5,14 +5,13 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
-use iced::advanced::svg as adv_svg;
 use iced::advanced::text as adv_text;
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::svg;
 use iced::{
     Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow,
     Size, Vector, mouse,
@@ -84,7 +83,7 @@ pub struct VirtualTable<'a, Message> {
     content_w: f32,
     selected_row: Option<usize>,
     coalesce_rev: u64,
-    flag_handles: &'a HashMap<&'static str, svg::Handle>,
+    flag_handles: &'a HashMap<&'static str, adv_image::Handle>,
     on_select: fn(usize) -> Message,
 }
 
@@ -98,7 +97,7 @@ impl<'a, Message> VirtualTable<'a, Message> {
         content_w: f32,
         selected_row: Option<usize>,
         coalesce_rev: u64,
-        flag_handles: &'a HashMap<&'static str, svg::Handle>,
+        flag_handles: &'a HashMap<&'static str, adv_image::Handle>,
         on_select: fn(usize) -> Message,
     ) -> Self {
         Self {
@@ -286,7 +285,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
         viewport: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
-        use iced::advanced::svg::Renderer as SvgRenderer;
+        use iced::advanced::image::Renderer as ImageRenderer;
         use iced::advanced::text::Renderer as TextRenderer;
 
         let bounds = layout.bounds();
@@ -400,11 +399,17 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                     if col_key == "country" {
                         let mut text_x = col_x + 10.0;
                         if let Some(handle) = self.flag_handles.get(row_data.country.as_str()) {
-                            renderer.draw_svg(
-                                adv_svg::Svg::new(handle.clone()),
+                            renderer.draw_image(
+                                adv_image::Image {
+                                    handle: handle.clone(),
+                                    filter_method: adv_image::FilterMethod::Nearest,
+                                    rotation: iced::Radians(0.0),
+                                    opacity: 1.0,
+                                    snap: true,
+                                },
                                 Rectangle {
-                                    x: text_x,
-                                    y: content_y + (content_h - 16.0) * 0.5,
+                                    x: text_x.round(),
+                                    y: (content_y + (content_h - 16.0) * 0.5).round(),
                                     width: 22.0,
                                     height: 16.0,
                                 },

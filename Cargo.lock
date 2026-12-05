@@ -1025,6 +1025,7 @@ dependencies = [
  "jiff",
  "regex",
  "reqwest",
+ "resvg",
  "serde",
  "serde_json",
  "sha2",
