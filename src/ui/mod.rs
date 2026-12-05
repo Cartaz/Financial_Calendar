@@ -2,6 +2,7 @@
 
 mod neumorphic;
 mod styles;
+mod table;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use suite_ui::theme::ThemeTokens;
 use tokio_util::sync::CancellationToken;
 
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
+use self::table::VirtualTable;
 
 /// Crisp 7x4 chevron SVG matching `NeuComboBox.qml`'s `"⌄"` indicator in `Theme.muted` (`#878787`).
 const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 7 4"><path d="M0.7 0.7 L3.5 3.2 L6.3 0.7" fill="none" stroke="#878787" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -37,7 +39,6 @@ const LH_22: text::LineHeight = text::LineHeight::Absolute(Pixels(30.0));
 const LH_13: text::LineHeight = text::LineHeight::Absolute(Pixels(18.0));
 const LH_12: text::LineHeight = text::LineHeight::Absolute(Pixels(17.0));
 const LH_11: text::LineHeight = text::LineHeight::Absolute(Pixels(15.0));
-const LH_10: text::LineHeight = text::LineHeight::Absolute(Pixels(14.0));
 
 /// Qt Quick `Popup { modal: true }` overlay dim color measured from PySide6 6.11 (`rgba(40,40,42,0.50)`).
 const MODAL_BACKDROP: Color = Color::from_rgba(40.0 / 255.0, 40.0 / 255.0, 42.0 / 255.0, 0.50);
@@ -51,7 +52,7 @@ use crate::core::constants::{
 use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
 use crate::core::models::{
-    ActiveSource, CalendarEvent, CalendarSource, DataOrigin, ImpactLevel, QuickRange,
+    ActiveSource, CalendarEvent, CalendarSource, DataOrigin, QuickRange,
 };
 use crate::core::notification_policy::NotificationPolicy;
 use crate::core::settings::{SettingsStore, normalize_selected_date};
@@ -152,6 +153,7 @@ pub struct FinancialCalendarApp {
     view: CalendarView,
 
     selected_row: Option<usize>,
+    table_coalesce_rev: u64,
     focused_header: Option<usize>,
     dragging_header: Option<usize>,
     drag_target_header: Option<usize>,
@@ -279,6 +281,7 @@ impl FinancialCalendarApp {
             quick_range,
             view,
             selected_row: None,
+            table_coalesce_rev: 1,
             focused_header: None,
             dragging_header: None,
             drag_target_header: None,
@@ -325,17 +328,37 @@ impl FinancialCalendarApp {
     }
 
     fn rebuild_view(&mut self) {
-        self.view = build_calendar_view(
+        self.rebuild_view_impl(true);
+    }
+
+    fn rebuild_view_preserve_partial_damage(&mut self) {
+        self.rebuild_view_impl(false);
+    }
+
+    fn rebuild_view_impl(&mut self, coalesce_bulk: bool) {
+        let new_view = build_calendar_view(
             &self.sources,
             &self.settings.data,
             &self.active_search,
             self.quick_range,
             None,
         );
+        let bulk_changed = coalesce_bulk
+            && (new_view.rows.len() != self.view.rows.len()
+                || new_view
+                    .rows
+                    .iter()
+                    .take(15)
+                    .zip(self.view.rows.iter().take(15))
+                    .any(|(a, b)| a.event_name != b.event_name || a.utc_dt != b.utc_dt));
+        self.view = new_view;
         if let Some(sel) = self.selected_row
             && sel >= self.view.rows.len()
         {
             self.selected_row = None;
+        }
+        if bulk_changed {
+            self.table_coalesce_rev = self.table_coalesce_rev.wrapping_add(1);
         }
     }
 
@@ -637,7 +660,7 @@ impl FinancialCalendarApp {
                     return self.show_feedback(err);
                 }
                 self.focused_header = Some(new);
-                self.rebuild_view();
+                self.rebuild_view_preserve_partial_damage();
                 Task::none()
             }
             Message::FocusHeader(col) => {
@@ -669,7 +692,15 @@ impl FinancialCalendarApp {
                 Task::none()
             }
             Message::SelectRow(idx) => {
-                self.selected_row = Some(idx);
+                let distant = self
+                    .selected_row
+                    .is_some_and(|prev| prev.abs_diff(idx) > 1);
+                if self.selected_row != Some(idx) {
+                    self.selected_row = Some(idx);
+                    if distant {
+                        self.table_coalesce_rev = self.table_coalesce_rev.wrapping_add(1);
+                    }
+                }
                 Task::none()
             }
             Message::ToggleLogs => {
@@ -901,7 +932,7 @@ impl FinancialCalendarApp {
                     return self.show_feedback(err);
                 }
                 self.settings_tz_draft = valid;
-                self.rebuild_view();
+                self.rebuild_view_preserve_partial_damage();
                 Task::none()
             }
             Err(err) => {
@@ -993,10 +1024,6 @@ impl FinancialCalendarApp {
         }
 
         Subscription::batch(subs)
-    }
-
-    fn flag_handle(&self, country: &str) -> Option<svg::Handle> {
-        self.flag_handles.get(country).cloned()
     }
 
     fn neu_btn<'a>(
@@ -1479,145 +1506,17 @@ impl FinancialCalendarApp {
             .align_y(Vertical::Center)
             .into()
         } else {
-            let mut rows_col = Column::new().width(Length::Fixed(content_w));
-            for (row_idx, row_data) in self.view.rows.iter().enumerate() {
-                let is_selected = self.selected_row == Some(row_idx);
-                let is_next_high = row_data.next_high;
-
-                let mut cells = Row::new()
-                    .width(Length::Fixed(table_w))
-                    .height(Length::Fixed(46.0))
-                    .align_y(Alignment::Center);
-
-                for (col_idx, &col_key) in cols.iter().enumerate() {
-                    let w = col_widths[col_idx];
-                    let display = row_data.display_value(col_key);
-                    let txt_color = if is_selected
-                        || (col_key == "impact" && row_data.impact == ImpactLevel::High)
-                    {
-                        ThemeTokens::ACCENT
-                    } else if row_data.past {
-                        ThemeTokens::MUTED
-                    } else {
-                        ThemeTokens::TEXT
-                    };
-
-                    let cell_inner: Element<'_, Message> = if col_key == "country" {
-                        let mut r = Row::new().spacing(7).align_y(Alignment::Center);
-                        if let Some(handle) = self.flag_handle(&row_data.country) {
-                            r = r.push(
-                                svg(handle)
-                                    .width(Length::Fixed(22.0))
-                                    .height(Length::Fixed(16.0)),
-                            );
-                        }
-                        r = r.push(
-                            text(display)
-                                .size(12)
-                                .line_height(LH_12)
-                                .color(txt_color)
-                                .wrapping(text::Wrapping::None),
-                        );
-                        r.into()
-                    } else if col_key == "event_name"
-                        && (!row_data.countdown.is_empty() || !row_data.duplicate_group.is_empty())
-                    {
-                        let sub = if row_data.duplicate_group.is_empty() {
-                            row_data.countdown.clone()
-                        } else if row_data.countdown.is_empty() {
-                            format!("corrispondenza {}", row_data.duplicate_group)
-                        } else {
-                            format!(
-                                "{}  ·  corrispondenza {}",
-                                row_data.countdown, row_data.duplicate_group
-                            )
-                        };
-                        let name_elided = elide_right(display, (w - 20.0).max(20.0), 6.7);
-                        column![
-                            text(name_elided)
-                                .size(12)
-                                .line_height(LH_12)
-                                .color(txt_color)
-                                .wrapping(text::Wrapping::None),
-                            text(sub)
-                                .size(10)
-                                .line_height(LH_10)
-                                .color(ThemeTokens::MUTED)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(0)
-                        .into()
-                    } else {
-                        let text_elided = elide_right(display, (w - 20.0).max(20.0), 6.7);
-                        text(text_elided)
-                            .size(12)
-                            .line_height(LH_12)
-                            .color(txt_color)
-                            .wrapping(text::Wrapping::None)
-                            .into()
-                    };
-
-                    cells = cells.push(
-                        container(cell_inner)
-                            .width(Length::Fixed(w))
-                            .height(Length::Fill)
-                            .padding([0, 10])
-                            .align_y(Vertical::Center)
-                            .clip(true),
-                    );
-                }
-
-                // Exact 1px top (selected) + 1px bottom border (nextHigh -> accent, selected -> insetLight, else divider)
-                let top_line: Element<'_, Message> = if is_selected {
-                    container(Space::new(Length::Fixed(table_w), Length::Fixed(1.0)))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(ThemeTokens::INSET_DARK)),
-                            ..Default::default()
-                        })
-                        .into()
-                } else {
-                    Space::new(Length::Fixed(table_w), Length::Fixed(1.0)).into()
-                };
-
-                let bottom_color = if is_next_high {
-                    ThemeTokens::ACCENT
-                } else if is_selected {
-                    ThemeTokens::INSET_LIGHT
-                } else {
-                    ThemeTokens::DIVIDER
-                };
-                let bottom_line = container(Space::new(Length::Fixed(table_w), Length::Fixed(1.0)))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(bottom_color)),
-                        ..Default::default()
-                    });
-
-                let row_widget = mouse_area(
-                    container(column![top_line, cells, bottom_line])
-                        .width(Length::Fixed(table_w))
-                        .height(Length::Fixed(48.0))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(ThemeTokens::SURFACE)),
-                            ..Default::default()
-                        }),
-                )
-                .on_press(Message::SelectRow(row_idx));
-
-                rows_col = rows_col.push(row_widget);
-            }
-
-            Scrollable::with_direction(
-                rows_col,
-                scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(6)
-                        .scroller_width(6)
-                        .margin(0),
-                ),
+            VirtualTable::new(
+                &self.view.rows,
+                cols,
+                col_widths,
+                table_w,
+                content_w,
+                self.selected_row,
+                self.table_coalesce_rev,
+                &self.flag_handles,
+                Message::SelectRow,
             )
-            .style(styles::neu_scrollbar)
-            .width(Length::Fixed(content_w))
-            .height(Length::Fill)
             .into()
         };
 
@@ -1784,19 +1683,6 @@ impl FinancialCalendarApp {
         .on_press(Message::CloseSettings);
 
         backdrop.into()
-    }
-}
-
-/// Approximate right-elision (`…`) matching QML `Text.ElideRight` for single-line table cells.
-fn elide_right(s: &str, max_width_px: f32, avg_char_px: f32) -> String {
-    let max_chars = (max_width_px / avg_char_px).floor().max(4.0) as usize;
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
     }
 }
 
