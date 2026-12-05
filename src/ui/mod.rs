@@ -1,5 +1,6 @@
 //! Pixel-exact Dark Neumorphism UI matching `ui/qml/Main.qml` and components.
 
+mod log_view;
 mod neumorphic;
 mod styles;
 mod table;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Column, Container, Row, Scrollable, Space, button, column, container, mouse_area, opaque,
+    Container, Row, Scrollable, Space, button, column, container, mouse_area, opaque,
     pick_list, row, scrollable, stack, svg, text, text_input, tooltip,
 };
 use iced::{
@@ -26,6 +27,7 @@ use suite_platform::{LogBuffer, XdgPaths};
 use suite_ui::theme::ThemeTokens;
 use tokio_util::sync::CancellationToken;
 
+use self::log_view::VirtualLogView;
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::table::VirtualTable;
 
@@ -1328,36 +1330,7 @@ impl FinancialCalendarApp {
         // 7. Collapsible Log Pane (Main.qml:437-463, Copia log anchored flush top-right)
         if self.show_logs {
             let log_h = (self.window_size.height * 0.2).round().clamp(90.0, 160.0);
-            let entries = self.logs.snapshot();
-            let mut log_list = Column::new().spacing(0).width(Length::Fill);
-            for entry in entries {
-                let col = if entry.level == "ERROR" {
-                    ThemeTokens::ACCENT
-                } else {
-                    ThemeTokens::MUTED
-                };
-                log_list = log_list.push(
-                    text(format!(
-                        "{} [{}] {}",
-                        entry.time, entry.level, entry.message
-                    ))
-                    .size(11)
-                    .line_height(LH_11)
-                    .color(col),
-                );
-            }
-            let log_scroll = scrollable(log_list)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(6)
-                        .scroller_width(6)
-                        .margin(0),
-                ))
-                .height(Length::Fill)
-                .width(Length::Fill)
-                .style(styles::neu_scrollbar);
-
-            let log_area = container(log_scroll)
+            let log_area = container(VirtualLogView::new(self.logs.snapshot()))
                 .padding(Padding {
                     top: 12.0,
                     right: 108.0,
