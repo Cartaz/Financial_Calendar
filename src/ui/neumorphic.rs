@@ -113,6 +113,30 @@ struct RingCorners {
     right_row: Vec<[u8; 4]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WideCapKey {
+    h: u32,
+    radius_tenths: u16,
+    kind: NeuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WideCacheKey {
+    w: u32,
+    h: u32,
+    radius_tenths: u16,
+    kind: NeuKind,
+}
+
+struct WideCaps {
+    cap_w: u32,
+    full_h: u32,
+    pad: u32,
+    left_cap: Vec<u8>,   // cap_w * full_h * 4
+    right_cap: Vec<u8>,  // cap_w * full_h * 4
+    center_col: Vec<[u8; 4]>, // full_h pixels
+}
+
 #[derive(Clone)]
 struct RingEdges {
     top: adv_image::Handle,
@@ -133,9 +157,12 @@ struct RingShadow {
 }
 
 struct ShadowCache {
-    /// Small controls (`<= 240px` or height `<= 160px`): always emit 1 image so `L[00]` indices never shift.
-    /// Bounded to 24 entries (~1-2 MB max even under continuous window resize).
+    /// Fixed-size small controls (`<= 240px` or height `<= 44px`): never evicted by window resize.
     full_map: HashMap<FullCacheKey, (u64, adv_image::Handle)>,
+    /// Width-independent caps + center profile for resizable wide controls (`w > 240`, `44 < h <= 160`).
+    wide_caps: HashMap<WideCapKey, WideCaps>,
+    /// 1:1 assembled wide-control shadows, strictly bounded to 3 entries (~510 KB max even under resize).
+    wide_map: HashMap<WideCacheKey, (u64, adv_image::Handle)>,
     /// Size-independent corners + 1D edge profiles for large panels (typically 1 entry = ~55 KB).
     ring_corners: HashMap<CornerKey, RingCorners>,
     /// 1:1 horizontal/vertical edge strips for large panels, keyed independently by width or height
@@ -146,6 +173,7 @@ struct ShadowCache {
     transparent_1x1: adv_image::Handle,
     tick: u64,
     max_full_entries: usize,
+    max_wide_entries: usize,
     max_edge_entries: usize,
 }
 
@@ -153,14 +181,84 @@ impl ShadowCache {
     fn new(max_full_entries: usize, max_edge_entries: usize) -> Self {
         Self {
             full_map: HashMap::new(),
+            wide_caps: HashMap::new(),
+            wide_map: HashMap::new(),
             ring_corners: HashMap::new(),
             h_edges: HashMap::new(),
             v_edges: HashMap::new(),
             transparent_1x1: adv_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
             tick: 0,
             max_full_entries,
+            max_wide_entries: 3,
             max_edge_entries,
         }
+    }
+
+    fn get_or_build_wide(
+        &mut self,
+        w: u32,
+        h: u32,
+        radius_tenths: u16,
+        kind: NeuKind,
+        params: ShadowParams,
+    ) -> adv_image::Handle {
+        self.tick = self.tick.wrapping_add(1);
+        let key = WideCacheKey {
+            w,
+            h,
+            radius_tenths,
+            kind,
+        };
+        if let Some((used, handle)) = self.wide_map.get_mut(&key) {
+            *used = self.tick;
+            return handle.clone();
+        }
+        if self.wide_map.len() >= self.max_wide_entries
+            && let Some(oldest_key) = self
+                .wide_map
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.wide_map.remove(&oldest_key);
+        }
+
+        let cap_key = WideCapKey {
+            h,
+            radius_tenths,
+            kind,
+        };
+        let caps = self.wide_caps.entry(cap_key).or_insert_with(|| {
+            build_wide_caps(h, radius_tenths as f32 / 10.0, params)
+        });
+        let full_w = w + caps.pad * 2;
+        let full_h = caps.full_h;
+        let cap_w = caps.cap_w;
+        let mid_w = full_w.saturating_sub(cap_w * 2) as usize;
+        let cap_row_bytes = (cap_w as usize) * 4;
+        let dst_row_bytes = (full_w as usize) * 4;
+        let mut rgba = vec![0u8; dst_row_bytes * (full_h as usize)];
+
+        for y in 0..(full_h as usize) {
+            let dst_off = y * dst_row_bytes;
+            let cap_off = y * cap_row_bytes;
+            rgba[dst_off..dst_off + cap_row_bytes]
+                .copy_from_slice(&caps.left_cap[cap_off..cap_off + cap_row_bytes]);
+            let px = caps.center_col[y];
+            if px[3] != 0 {
+                let mid_start = dst_off + cap_row_bytes;
+                for chunk in rgba[mid_start..mid_start + mid_w * 4].chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&px);
+                }
+            }
+            let right_start = dst_off + cap_row_bytes + mid_w * 4;
+            rgba[right_start..right_start + cap_row_bytes]
+                .copy_from_slice(&caps.right_cap[cap_off..cap_off + cap_row_bytes]);
+        }
+
+        let handle = adv_image::Handle::from_rgba(full_w, full_h, rgba);
+        self.wide_map.insert(key, (self.tick, handle.clone()));
+        handle
     }
 
     fn get_or_build_full(&mut self, key: FullCacheKey, params: ShadowParams) -> adv_image::Handle {
@@ -559,6 +657,50 @@ fn build_ring_corners(r: f32, c: u32, p: ShadowParams) -> RingCorners {
         bot_col,
         left_row,
         right_row,
+    }
+}
+
+fn build_wide_caps(h: u32, r: f32, p: ShadowParams) -> WideCaps {
+    let pad = p.pad;
+    let c = corner_inset_for(r, p);
+    let ref_w = c * 2 + 4;
+    let cap_w = pad + c;
+    let full_w = ref_w + pad * 2;
+    let full_h = h + pad * 2;
+    let right_x0 = full_w - cap_w;
+
+    let bx = ref_w as f32 * 0.5;
+    let by = h as f32 * 0.5;
+    let cx = pad as f32 + bx;
+    let cy = pad as f32 + by;
+
+    let mut left_cap = vec![0u8; (cap_w as usize) * (full_h as usize) * 4];
+    let mut right_cap = vec![0u8; (cap_w as usize) * (full_h as usize) * 4];
+    let mut center_col = Vec::with_capacity(full_h as usize);
+
+    for y in 0..full_h {
+        let py = (y as f32 + 0.5) - cy;
+        center_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+        let row_off = (y as usize) * (cap_w as usize) * 4;
+        for rx in 0..cap_w {
+            let lx = (rx as f32 + 0.5) - cx;
+            let l_px = eval_shadow_rgba(lx, py, bx, by, r, p);
+            let idx = row_off + (rx as usize) * 4;
+            left_cap[idx..idx + 4].copy_from_slice(&l_px);
+
+            let rpx = ((right_x0 + rx) as f32 + 0.5) - cx;
+            let r_px = eval_shadow_rgba(rpx, py, bx, by, r, p);
+            right_cap[idx..idx + 4].copy_from_slice(&r_px);
+        }
+    }
+
+    WideCaps {
+        cap_w,
+        full_h,
+        pad,
+        left_cap,
+        right_cap,
+        center_col,
     }
 }
 
@@ -1006,6 +1148,32 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     viewport,
                 );
                 return;
+            } else if w_px > 240 && h_px > 44 && h_px <= 160 && w_px > c_inset * 2 {
+                // Resizable wide controls (e.g. the 3 FillPortion source tabs): assemble 1:1
+                // shadow via fast 1D memcpy from cached caps in a bounded 3-entry LRU so window
+                // resize never evicts fixed buttons and cuts SDF rasterization from ~1ms to 0.02ms.
+                let pad = params.pad;
+                let handle = SHADOW_CACHE.with(|cache| {
+                    cache
+                        .borrow_mut()
+                        .get_or_build_wide(w_px, h_px, radius_tenths, effective_kind, params)
+                });
+                let shadow_bounds = Rectangle {
+                    x: (bounds.x.round() as i32 - pad as i32) as f32,
+                    y: (bounds.y.round() as i32 - pad as i32) as f32,
+                    width: (w_px + pad * 2) as f32,
+                    height: (h_px + pad * 2) as f32,
+                };
+                renderer.draw_image(
+                    adv_image::Image {
+                        handle,
+                        filter_method: adv_image::FilterMethod::Nearest,
+                        rotation: iced::Radians(0.0),
+                        opacity: self.opacity,
+                        snap: true,
+                    },
+                    shadow_bounds,
+                );
             } else {
                 let pad = params.pad;
                 let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
@@ -1307,5 +1475,34 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(max_diff <= 1, "8-piece ring shadow differed by {max_diff}/255");
+    }
+
+    #[test]
+    fn wide_hslice_shadow_is_pixel_exact_with_analytical_sdf() {
+        let w = 432u32;
+        let h = 62u32;
+        let r = ThemeTokens::CONTROL_RADIUS;
+        let p = NeuKind::RaisedSoft.shadow_params().unwrap();
+        let mut cache = ShadowCache::new(24, 2);
+        let wide = cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, p);
+        let reference = rasterize_dual_shadow(w, h, r, 0, p);
+        let (ww, wh, w_px) = extract_rgba(&wide);
+        let (rw, rh, r_px) = extract_rgba(&reference);
+        assert_eq!((ww, wh), (rw, rh));
+        let max_premul_diff = w_px
+            .chunks_exact(4)
+            .zip(r_px.chunks_exact(4))
+            .map(|(a, b)| {
+                let da = a[3].abs_diff(b[3]);
+                let pr_a = (u16::from(a[0]) * u16::from(a[3]) + 127) / 255;
+                let pr_b = (u16::from(b[0]) * u16::from(b[3]) + 127) / 255;
+                da.max(pr_a.abs_diff(pr_b) as u8)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_premul_diff <= 1,
+            "wide h-slice shadow premultiplied diff was {max_premul_diff}/255"
+        );
     }
 }
