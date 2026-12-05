@@ -11,7 +11,9 @@ use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 
 use crate::core::constants::{PAST_EVENT_CUTOFF_HOURS, columns_for};
-use crate::core::event_matching::{build_duplicate_groups, casefold_str, event_identity};
+use crate::core::event_matching::{
+    build_duplicate_groups_with_ts, casefold_into, casefold_str, event_identity,
+};
 use crate::core::models::{
     ActiveSource, CalendarEvent, CalendarSource, DataOrigin, ImpactLevel, QuickRange,
 };
@@ -155,7 +157,7 @@ impl PartialOrd for NaturalPart {
 }
 
 fn natural_key(value: &str) -> Vec<NaturalPart> {
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(4);
     let mut cur = String::new();
     let mut in_digits: Option<bool> = None;
 
@@ -166,13 +168,17 @@ fn natural_key(value: &str) -> Vec<NaturalPart> {
         if digits {
             if let Ok(n) = cur.parse::<u128>() {
                 parts.push(NaturalPart::Num(n));
-            } else {
-                parts.push(NaturalPart::Text(casefold_str(cur)));
+                cur.clear();
+                return;
             }
+        }
+        if cur.is_ascii() {
+            cur.make_ascii_lowercase();
+            parts.push(NaturalPart::Text(std::mem::take(cur)));
         } else {
             parts.push(NaturalPart::Text(casefold_str(cur)));
+            cur.clear();
         }
-        cur.clear();
     };
 
     for ch in value.chars() {
@@ -200,8 +206,7 @@ static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Parse the signed magnitude of an economic value (`-0.5%`, `9.5K`, `-$1.2B`, `5e-05`, `−0.5%`, `25bps`, `3Bcf`).
-pub fn parse_economic_numeric(value: &str) -> Option<f64> {
+fn parse_economic_numeric_regex(value: &str) -> Option<f64> {
     let cleaned = value.replace(',', "").replace('\u{2212}', "-");
     let caps = NUMBER_RE.captures(&cleaned)?;
     let sign = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -219,6 +224,158 @@ pub fn parse_economic_numeric(value: &str) -> Option<f64> {
         return None;
     }
     Some(if res == 0.0 { 0.0 } else { res })
+}
+
+/// Parse the signed magnitude of an economic value (`-0.5%`, `9.5K`, `-$1.2B`, `5e-05`, `−0.5%`, `25bps`, `3Bcf`).
+pub fn parse_economic_numeric(value: &str) -> Option<f64> {
+    if value.is_empty() || !value.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if value.len() > 120 {
+        return parse_economic_numeric_regex(value);
+    }
+
+    // Zero-allocation stack cleaning of `,` and Unicode minus `\u{2212}` (`0xE2 0x88 0x92`).
+    let bytes = value.as_bytes();
+    let mut buf = [0u8; 128];
+    let mut n = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b',' {
+            idx += 1;
+            continue;
+        }
+        if b == 0xE2 && idx + 2 < bytes.len() && bytes[idx + 1] == 0x88 && bytes[idx + 2] == 0x92 {
+            buf[n] = b'-';
+            n += 1;
+            idx += 3;
+            continue;
+        }
+        // Fallback to regex only if non-ASCII whitespace might exist
+        if b >= 0x80
+            && !(b == 0xE2
+                && idx + 2 < bytes.len()
+                && bytes[idx + 1] == 0x82
+                && bytes[idx + 2] == 0xAC)
+            && !(b == 0xC2 && idx + 1 < bytes.len() && (bytes[idx + 1] == 0xA3 || bytes[idx + 1] == 0xA5))
+        {
+            return parse_economic_numeric_regex(value);
+        }
+        buf[n] = b;
+        n += 1;
+        idx += 1;
+    }
+
+    let s = &buf[..n];
+    let mut start = 0usize;
+    while start < n {
+        let mut p = start;
+        let mut neg = false;
+        if s[p] == b'+' {
+            p += 1;
+        } else if s[p] == b'-' {
+            neg = true;
+            p += 1;
+        }
+        while p < n && s[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < n {
+            if s[p] == b'$' {
+                p += 1;
+            } else if s[p] == 0xE2 && p + 2 < n && s[p + 1] == 0x82 && s[p + 2] == 0xAC {
+                p += 3; // €
+            } else if s[p] == 0xC2 && p + 1 < n && (s[p + 1] == 0xA3 || s[p + 1] == 0xA5) {
+                p += 2; // £ / ¥
+            }
+        }
+        while p < n && s[p].is_ascii_whitespace() {
+            p += 1;
+        }
+
+        let num_start = p;
+        let has_num = if p < n && s[p].is_ascii_digit() {
+            while p < n && s[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p < n && s[p] == b'.' {
+                p += 1;
+                while p < n && s[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            true
+        } else if p + 1 < n && s[p] == b'.' && s[p + 1].is_ascii_digit() {
+            p += 2;
+            while p < n && s[p].is_ascii_digit() {
+                p += 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        if !has_num {
+            // Advance past one UTF-8 char
+            start += if s[start] < 0x80 {
+                1
+            } else if s[start] < 0xE0 {
+                2
+            } else {
+                3
+            };
+            continue;
+        }
+
+        if p < n && (s[p] == b'e' || s[p] == b'E') {
+            let mut ep = p + 1;
+            if ep < n && (s[ep] == b'+' || s[ep] == b'-') {
+                ep += 1;
+            }
+            if ep < n && s[ep].is_ascii_digit() {
+                while ep < n && s[ep].is_ascii_digit() {
+                    ep += 1;
+                }
+                p = ep;
+            }
+        }
+        let num_end = p;
+
+        let num_str = std::str::from_utf8(&s[num_start..num_end]).ok()?;
+        let mut base: f64 = num_str.parse().ok()?;
+        if neg {
+            base = -base;
+        }
+
+        while p < n && s[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let mult = if p < n && matches!(s[p], b'K' | b'M' | b'B' | b'T') {
+            let suffix = s[p];
+            let next_is_alpha = p + 1 < n && s[p + 1].is_ascii_alphabetic();
+            if next_is_alpha {
+                1.0
+            } else {
+                match suffix {
+                    b'K' => 1e3,
+                    b'M' => 1e6,
+                    b'B' => 1e9,
+                    b'T' => 1e12,
+                    _ => 1.0,
+                }
+            }
+        } else {
+            1.0
+        };
+
+        let res = base * mult;
+        if !res.is_finite() {
+            return None;
+        }
+        return Some(if res == 0.0 { 0.0 } else { res });
+    }
+    None
 }
 
 fn is_numeric_column(key: &str) -> bool {
@@ -262,23 +419,30 @@ pub fn sort_rows(mut rows: Vec<ViewRow>, key: &str, descending: bool) -> Vec<Vie
         return out;
     }
 
-    rows.sort_by(|a, b| {
-        let ka = natural_key(a.cell_value(key));
-        let kb = natural_key(b.cell_value(key));
-        let ord = ka.cmp(&kb);
+    // Schwartzian transform: compute each natural sort key once O(N) instead of O(N log N).
+    let mut keyed: Vec<(Vec<NaturalPart>, ViewRow)> = rows
+        .into_iter()
+        .map(|row| {
+            let k = natural_key(row.cell_value(key));
+            (k, row)
+        })
+        .collect();
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        let ord = ka.cmp(kb);
         if descending { ord.reverse() } else { ord }
     });
-    rows
+    keyed.into_iter().map(|(_, row)| row).collect()
 }
 
-pub fn filter_source_events(
+fn filter_source_events_with_ts(
     events: &[CalendarEvent],
     region: &str,
     impact: &str,
     date_dmy: &str,
     target_tz: &TimeZone,
     now: Timestamp,
-) -> Vec<CalendarEvent> {
+    out: &mut Vec<(CalendarEvent, Option<Timestamp>)>,
+) {
     let cutoff = now - SignedDuration::from_hours(PAST_EVENT_CUTOFF_HOURS);
     let wanted_impact = if impact == "ALL" {
         None
@@ -286,8 +450,17 @@ pub fn filter_source_events(
         ImpactLevel::from_str_strict(impact)
     };
 
-    let mut out = Vec::with_capacity(events.len());
+    out.reserve(events.len());
     for ev in events {
+        // Check cheapest predicates before parsing timestamps or formatting local dates.
+        if region != "ALL" && ev.country != region {
+            continue;
+        }
+        if let Some(wi) = wanted_impact
+            && ev.impact != wi
+        {
+            continue;
+        }
         let parsed = if ev.utc_dt.is_empty() {
             None
         } else {
@@ -306,20 +479,24 @@ pub fn filter_source_events(
         if !date_dmy.is_empty() && local_date != date_dmy {
             continue;
         }
-        if region != "ALL" && ev.country != region {
-            continue;
-        }
-        if let Some(wi) = wanted_impact
-            && ev.impact != wi
-        {
-            continue;
-        }
         let mut converted = ev.clone();
         converted.time = local_time;
         converted.date = local_date;
-        out.push(converted);
+        out.push((converted, parsed));
     }
-    out
+}
+
+pub fn filter_source_events(
+    events: &[CalendarEvent],
+    region: &str,
+    impact: &str,
+    date_dmy: &str,
+    target_tz: &TimeZone,
+    now: Timestamp,
+) -> Vec<CalendarEvent> {
+    let mut pairs = Vec::new();
+    filter_source_events_with_ts(events, region, impact, date_dmy, target_tz, now, &mut pairs);
+    pairs.into_iter().map(|(ev, _)| ev).collect()
 }
 
 pub fn build_calendar_view(
@@ -357,26 +534,37 @@ pub fn build_calendar_view(
     let region = settings.selected_region(active);
     let impact = settings.selected_impact(active);
 
-    let mut events = Vec::new();
+    let mut pairs = Vec::new();
     for &src in active.underlying() {
         if let Some(st) = sources_map.get(&src) {
-            events.extend(filter_source_events(
-                &st.events, region, impact, &date_dmy, &zone, now,
-            ));
+            filter_source_events_with_ts(
+                &st.events, region, impact, &date_dmy, &zone, now, &mut pairs,
+            );
         }
     }
-    events.sort_by_key(|ev| try_parse_utc(&ev.utc_dt).unwrap_or(Timestamp::MAX));
+    pairs.sort_by_key(|(_, ts)| ts.unwrap_or(Timestamp::MAX));
+
+    let mut events = Vec::with_capacity(pairs.len());
+    let mut timestamps = Vec::with_capacity(pairs.len());
+    for (ev, ts) in pairs {
+        events.push(ev);
+        timestamps.push(ts);
+    }
 
     let groups = if active == ActiveSource::Combined {
-        build_duplicate_groups(&events)
+        build_duplicate_groups_with_ts(&events, &timestamps)
     } else {
         HashMap::new()
     };
 
     let needle = casefold_str(search.trim());
+    let mut haystack = if needle.is_empty() {
+        String::new()
+    } else {
+        String::with_capacity(128)
+    };
     let mut rows = Vec::with_capacity(events.len());
-    for ev in &events {
-        let ts = try_parse_utc(&ev.utc_dt);
+    for (ev, ts) in events.into_iter().zip(timestamps.into_iter()) {
         let seconds = ts.map(|t| t.duration_since(now).as_secs_f64());
 
         if quick_range == QuickRange::Next24 {
@@ -387,33 +575,41 @@ pub fn build_calendar_view(
         }
 
         if !needle.is_empty() {
-            let haystack = casefold_str(&format!(
-                "{} {} {} {} {} {} {}",
-                ev.event_name,
-                ev.country,
-                ev.impact.as_str(),
-                ev.actual,
-                ev.forecast,
-                ev.previous,
-                ev.deviation
-            ));
+            haystack.clear();
+            casefold_into(&ev.event_name, &mut haystack);
+            haystack.push(' ');
+            casefold_into(&ev.country, &mut haystack);
+            haystack.push(' ');
+            casefold_into(ev.impact.as_str(), &mut haystack);
+            haystack.push(' ');
+            casefold_into(&ev.actual, &mut haystack);
+            haystack.push(' ');
+            casefold_into(&ev.forecast, &mut haystack);
+            haystack.push(' ');
+            casefold_into(&ev.previous, &mut haystack);
+            haystack.push(' ');
+            casefold_into(&ev.deviation, &mut haystack);
             if !haystack.contains(&needle) {
                 continue;
             }
         }
 
-        let dup = groups.get(&event_identity(ev)).cloned().unwrap_or_default();
+        let dup = if groups.is_empty() {
+            String::new()
+        } else {
+            groups.get(&event_identity(&ev)).cloned().unwrap_or_default()
+        };
 
         rows.push(ViewRow {
-            date: ev.date.clone(),
-            time: ev.time.clone(),
-            country: ev.country.clone(),
-            event_name: ev.event_name.clone(),
-            actual: ev.actual.clone(),
-            forecast: ev.forecast.clone(),
-            previous: ev.previous.clone(),
-            deviation: ev.deviation.clone(),
-            utc_dt: ev.utc_dt.clone(),
+            date: ev.date,
+            time: ev.time,
+            country: ev.country,
+            event_name: ev.event_name,
+            actual: ev.actual,
+            forecast: ev.forecast,
+            previous: ev.previous,
+            deviation: ev.deviation,
+            utc_dt: ev.utc_dt,
             source: ev.source,
             impact: ev.impact,
             duplicate_group: dup,
@@ -557,5 +753,63 @@ pub fn build_calendar_view(
         active_source: active,
         sort_key,
         sort_direction,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_economic_numeric_fast_matches_regex_on_edge_cases() {
+        let cases = [
+            "",
+            "—",
+            "N/A",
+            "0.3%",
+            "0.25%",
+            "-0.5%",
+            "-1.2%",
+            "1.0%",
+            "10K",
+            "9.5K",
+            "-0.1%",
+            "1.2M",
+            "950K",
+            "1,250K",
+            "1.2",
+            "5e-05",
+            "-$1.2B",
+            "$900M",
+            "-1.5e-3",
+            "25bps",
+            "\u{2212}0.5%",
+            "3Bcf",
+            "€ 12.5M",
+            "£-4.2K",
+            "¥100B",
+            "abc + € 12.5M",
+            ".5%",
+            "1.",
+            ".",
+            "e5",
+            "1e+",
+            "--5",
+            "+-5",
+            "0.0",
+            "-0.0",
+            "3.4T",
+            "3.4Tx",
+        ];
+        for c in cases {
+            assert_eq!(
+                parse_economic_numeric(c),
+                parse_economic_numeric_regex(c),
+                "mismatch on {c:?}"
+            );
+        }
+        assert!(try_parse_utc("0001-01-01T00:00:00Z").is_some());
+        assert!(try_parse_utc("9999-12-30T21:59:59+00:00").is_some());
+        assert!(try_parse_utc("0000-12-31T23:59:59Z").is_none());
     }
 }

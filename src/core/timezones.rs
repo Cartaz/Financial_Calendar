@@ -2,7 +2,7 @@
 //! Matches `config/timezones.py` and `core/time_utils.py`.
 
 use std::fs;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -10,6 +10,11 @@ use regex::Regex;
 
 static UTC_OFFSET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^UTC([+-])(\d{2}):(\d{2})$").unwrap());
+static LOCALTIME_TZ: OnceLock<Option<TimeZone>> = OnceLock::new();
+
+// Exact UTC seconds bounds for years 0001..=9999 (`0001-01-01T00:00:00Z` .. `9999-12-31T23:59:59Z`).
+const MIN_UTC_YEAR_1_SECS: i64 = -62_135_596_800;
+const MAX_UTC_YEAR_9999_SECS: i64 = 253_402_300_799;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TimeError {
@@ -29,8 +34,13 @@ pub fn resolve_timezone(value: &str) -> Result<TimeZone, TimeError> {
                 });
             }
         }
-        if let Ok(bytes) = fs::read("/etc/localtime")
-            && let Ok(tz) = TimeZone::tzif("local", &bytes)
+        if let Some(tz) = LOCALTIME_TZ
+            .get_or_init(|| {
+                fs::read("/etc/localtime")
+                    .ok()
+                    .and_then(|bytes| TimeZone::tzif("local", &bytes).ok())
+            })
+            .clone()
         {
             return Ok(tz);
         }
@@ -81,8 +91,10 @@ pub fn try_parse_utc(value: &str) -> Option<Timestamp> {
         return None;
     }
     let ts = text.parse::<Timestamp>().ok()?;
-    let year = ts.to_zoned(TimeZone::UTC).year();
-    (1..=9999).contains(&year).then_some(ts)
+    let sec = ts.as_second();
+    (MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS)
+        .contains(&sec)
+        .then_some(ts)
 }
 
 pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, TimeError> {
@@ -95,8 +107,8 @@ pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, 
             "{field_name} non valido o privo di timezone esplicita: {text}"
         ))
     })?;
-    let year = ts.to_zoned(TimeZone::UTC).year();
-    if !(1..=9999).contains(&year) {
+    let sec = ts.as_second();
+    if !(MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS).contains(&sec) {
         return Err(TimeError::Invalid(format!(
             "{field_name} fuori intervallo UTC (1..=9999): {text}"
         )));
