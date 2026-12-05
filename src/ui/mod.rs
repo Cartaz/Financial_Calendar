@@ -1,5 +1,6 @@
 //! Pixel-exact Dark Neumorphism UI matching `ui/qml/Main.qml` and components.
 
+mod header;
 mod log_view;
 mod neumorphic;
 mod styles;
@@ -27,6 +28,7 @@ use suite_platform::{LogBuffer, XdgPaths};
 use suite_ui::theme::ThemeTokens;
 use tokio_util::sync::CancellationToken;
 
+use self::header::TableHeader;
 use self::log_view::VirtualLogView;
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::table::VirtualTable;
@@ -49,7 +51,7 @@ use crate::core::cache::CalendarCache;
 use crate::core::calendar_view::{CalendarView, SourceState, ViewRow, build_calendar_view};
 use crate::core::constants::{
     AUTO_REFRESH_OPTIONS, AppMeta, IMPACT_FILTER_OPTIONS, NOTIFICATION_LEAD_OPTIONS, REGIONS,
-    column_label, column_width, columns_for, flag_svg_bytes,
+    column_width, columns_for, flag_svg_bytes,
 };
 use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
@@ -1386,79 +1388,20 @@ impl FinancialCalendarApp {
         let card_inner_w = (self.window_size.width - 64.0).max(0.0);
         let content_w = table_w.max(card_inner_w);
 
-        // Header row (height 42px, NeuHeaderDelegate — exact widths matching CalendarTableModel.columnWidth)
-        let mut header_row = Row::new().height(Length::Fixed(42.0));
-        for (col_idx, &col_key) in cols.iter().enumerate() {
-            let suffix = if self.view.sort_key == col_key {
-                if self.view.sort_direction == "asc" {
-                    " ↑"
-                } else {
-                    " ↓"
-                }
-            } else {
-                ""
-            };
-            let label = format!("{}{suffix}", column_label(col_key));
-            let is_focused =
-                self.focused_header == Some(col_idx) || self.dragging_header == Some(col_idx);
-            let is_pressed = self.dragging_header == Some(col_idx);
-            let label_color = if is_focused {
-                ThemeTokens::ACCENT
-            } else {
-                ThemeTokens::TEXT
-            };
-
-            let cell_content = container(
-                text(label)
-                    .size(13)
-                    .line_height(LH_13)
-                    .color(label_color)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding([0, 8])
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center);
-
-            let surface = NeuSurface::new(
-                cell_content,
-                if is_pressed {
-                    NeuKind::Inset
-                } else {
-                    NeuKind::RaisedSoft
-                },
-            )
-            .radius(ThemeTokens::CONTROL_RADIUS)
-            .focused(is_focused)
-            .interactive(!is_pressed)
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-            let interactive = mouse_area(
-                container(surface)
-                    .padding(3)
-                    .width(Length::Fixed(col_widths[col_idx]))
-                    .height(Length::Fixed(42.0)),
-            )
-            .interaction(iced::mouse::Interaction::Pointer)
-            .on_press(Message::HeaderDragStart(col_idx))
-            .on_enter(Message::HeaderHover(col_idx))
-            .on_release(Message::HeaderDragEnd);
-
-            let tipped = tooltip(
-                interactive,
-                container(
-                    text("Ordina · Alt+← / Alt+→ sposta la colonna")
-                        .size(11)
-                        .line_height(LH_11),
-                )
-                .padding([5, 8])
-                .style(styles::tooltip_box),
-                tooltip::Position::Bottom,
-            );
-            header_row = header_row.push(tipped);
-        }
+        // Consolidated 2-layer header bar (height 42px, NeuHeaderDelegate parity across 8/9/10 cols)
+        let header: Element<'_, Message> = TableHeader::new(
+            cols,
+            col_widths.clone(),
+            content_w,
+            &self.view.sort_key,
+            &self.view.sort_direction,
+            self.focused_header,
+            self.dragging_header,
+            Message::HeaderDragStart,
+            Message::HeaderHover,
+            || Message::HeaderDragEnd,
+        )
+        .into();
 
         // Body rows (height 48px each, separated by 10px gap below header matching Main.qml:376-380)
         let body: Element<'_, Message> = if self.view.rows.is_empty() {
@@ -1494,18 +1437,9 @@ impl FinancialCalendarApp {
             .into()
         };
 
-        let clipped_header = container(header_row)
+        let table_inner = column![header, Space::with_height(Length::Fixed(10.0)), body]
             .width(Length::Fixed(content_w))
-            .height(Length::Fixed(42.0))
-            .clip(true);
-
-        let table_inner = column![
-            clipped_header,
-            Space::with_height(Length::Fixed(10.0)),
-            body
-        ]
-        .width(Length::Fixed(content_w))
-        .height(Length::Fill);
+            .height(Length::Fill);
 
         let h_scroll = Scrollable::with_direction(
             table_inner,

@@ -32,7 +32,7 @@ struct TableState {
     scroll_y: f32,
     scrollbar_hovered: bool,
     scrollbar_drag_start: Option<(f32, f32)>, // (cursor_y, initial_scroll_y)
-    last_coalesce_sig: Cell<(u64, u32)>,      // (coalesce_rev, scroll_y_bits)
+    last_coalesce_sig: Cell<(u64, u32, u32)>, // (coalesce_rev, scroll_y_bits, viewport_x_bits)
     parity: Cell<u8>,
 }
 
@@ -297,7 +297,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
         let max_s = state.max_scroll(self.rows.len(), bounds.height);
         let scroll_y = state.scroll_y.clamp(0.0, max_s);
 
-        let sig = (self.coalesce_rev, scroll_y.to_bits());
+        let sig = (self.coalesce_rev, scroll_y.to_bits(), viewport.x.to_bits());
         let mut parity = state.parity.get();
         if state.last_coalesce_sig.get() != sig {
             state.last_coalesce_sig.set(sig);

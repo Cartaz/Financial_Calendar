@@ -288,6 +288,51 @@ thread_local! {
     static SHADOW_CACHE: RefCell<ShadowCache> = RefCell::new(ShadowCache::new(24, 2));
 }
 
+pub(crate) fn small_shadow_for(
+    bounds: Rectangle,
+    radius: f32,
+    kind: NeuKind,
+) -> Option<(adv_image::Handle, Rectangle)> {
+    let params = kind.shadow_params()?;
+    let w_px = bounds.width.round().max(1.0) as u32;
+    let h_px = bounds.height.round().max(1.0) as u32;
+    let radius_tenths = (radius * 10.0).round() as u16;
+    let pad = params.pad;
+    let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
+    let raw_x = bounds.x.round() as i32 - pad as i32;
+    let raw_y = bounds.y.round() as i32 - pad as i32;
+    let extra_x = if uses_half_scale {
+        raw_x.rem_euclid(2) as u32
+    } else {
+        0
+    };
+    let extra_y = if uses_half_scale {
+        raw_y.rem_euclid(2) as u32
+    } else {
+        0
+    };
+    let parity = (extra_x as u8) | ((extra_y as u8) << 1);
+    let key = FullCacheKey {
+        w: w_px,
+        h: h_px,
+        radius_tenths,
+        kind,
+        parity,
+    };
+    let handle = SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params));
+    let shadow_bounds = Rectangle {
+        x: (raw_x - extra_x as i32) as f32,
+        y: (raw_y - extra_y as i32) as f32,
+        width: (w_px + pad * 2 + extra_x) as f32,
+        height: (h_px + pad * 2 + extra_y) as f32,
+    };
+    Some((handle, shadow_bounds))
+}
+
+pub(crate) fn transparent_placeholder() -> adv_image::Handle {
+    SHADOW_CACHE.with(|cache| cache.borrow().transparent_1x1.clone())
+}
+
 #[inline]
 fn corner_inset_for(r: f32, p: ShadowParams) -> u32 {
     let max_off = p
