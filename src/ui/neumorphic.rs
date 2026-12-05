@@ -84,9 +84,8 @@ struct CornerKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct EdgeKey {
-    w: u32,
-    h: u32,
+struct DimEdgeKey {
+    len: u32,
     radius_tenths: u16,
     kind: NeuKind,
 }
@@ -139,8 +138,10 @@ struct ShadowCache {
     full_map: HashMap<FullCacheKey, (u64, adv_image::Handle)>,
     /// Size-independent corners + 1D edge profiles for large panels (typically 1 entry = ~55 KB).
     ring_corners: HashMap<CornerKey, RingCorners>,
-    /// 1:1 edge strips for large panels, strictly bounded to 2 entries (~0.7 MB max even under resize).
-    ring_edges: HashMap<EdgeKey, (u64, RingEdges)>,
+    /// 1:1 horizontal/vertical edge strips for large panels, keyed independently by width or height
+    /// (bounded to 2 entries each, ~0.7 MB max) so vertical-only resizes reuse horizontal strips.
+    h_edges: HashMap<DimEdgeKey, (u64, adv_image::Handle, adv_image::Handle)>,
+    v_edges: HashMap<DimEdgeKey, (u64, adv_image::Handle, adv_image::Handle)>,
     /// 4-byte transparent placeholder keeping parent-layer image indices invariant across Raised <-> Inset toggles.
     transparent_1x1: adv_image::Handle,
     tick: u64,
@@ -153,7 +154,8 @@ impl ShadowCache {
         Self {
             full_map: HashMap::new(),
             ring_corners: HashMap::new(),
-            ring_edges: HashMap::new(),
+            h_edges: HashMap::new(),
+            v_edges: HashMap::new(),
             transparent_1x1: adv_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
             tick: 0,
             max_full_entries,
@@ -212,44 +214,58 @@ impl ShadowCache {
         let bl = corners.bl.clone();
         let br = corners.br.clone();
 
-        let ekey = EdgeKey {
-            w,
-            h,
+        let mid_w = w.saturating_sub(corner_inset * 2).max(1);
+        let mid_h = h.saturating_sub(corner_inset * 2).max(1);
+
+        let hkey = DimEdgeKey {
+            len: mid_w,
             radius_tenths,
             kind,
         };
-        if let Some((used, edges)) = self.ring_edges.get_mut(&ekey) {
+        let (top, bottom) = if let Some((used, t, b)) = self.h_edges.get_mut(&hkey) {
             *used = self.tick;
-            return RingShadow {
-                corner_inset,
-                pad,
-                tl,
-                tr,
-                bl,
-                br,
-                edges: edges.clone(),
-            };
-        }
-        if self.ring_edges.len() >= self.max_edge_entries
-            && let Some(oldest_key) = self
-                .ring_edges
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.ring_edges.remove(&oldest_key);
-        }
-
-        let mid_w = w.saturating_sub(corner_inset * 2).max(1);
-        let mid_h = h.saturating_sub(corner_inset * 2).max(1);
-        let corners_ref = self.ring_corners.get(&ckey).unwrap();
-        let edges = RingEdges {
-            top: build_h_strip(&corners_ref.top_col, mid_w),
-            bottom: build_h_strip(&corners_ref.bot_col, mid_w),
-            left: build_v_strip(&corners_ref.left_row, mid_h),
-            right: build_v_strip(&corners_ref.right_row, mid_h),
+            (t.clone(), b.clone())
+        } else {
+            if self.h_edges.len() >= self.max_edge_entries
+                && let Some(oldest_key) = self
+                    .h_edges
+                    .iter()
+                    .min_by_key(|(_, (t, _, _))| *t)
+                    .map(|(k, _)| *k)
+            {
+                self.h_edges.remove(&oldest_key);
+            }
+            let corners_ref = self.ring_corners.get(&ckey).unwrap();
+            let t = build_h_strip(&corners_ref.top_col, mid_w);
+            let b = build_h_strip(&corners_ref.bot_col, mid_w);
+            self.h_edges.insert(hkey, (self.tick, t.clone(), b.clone()));
+            (t, b)
         };
-        self.ring_edges.insert(ekey, (self.tick, edges.clone()));
+
+        let vkey = DimEdgeKey {
+            len: mid_h,
+            radius_tenths,
+            kind,
+        };
+        let (left, right) = if let Some((used, l, r)) = self.v_edges.get_mut(&vkey) {
+            *used = self.tick;
+            (l.clone(), r.clone())
+        } else {
+            if self.v_edges.len() >= self.max_edge_entries
+                && let Some(oldest_key) = self
+                    .v_edges
+                    .iter()
+                    .min_by_key(|(_, (t, _, _))| *t)
+                    .map(|(k, _)| *k)
+            {
+                self.v_edges.remove(&oldest_key);
+            }
+            let corners_ref = self.ring_corners.get(&ckey).unwrap();
+            let l = build_v_strip(&corners_ref.left_row, mid_h);
+            let r = build_v_strip(&corners_ref.right_row, mid_h);
+            self.v_edges.insert(vkey, (self.tick, l.clone(), r.clone()));
+            (l, r)
+        };
 
         RingShadow {
             corner_inset,
@@ -258,7 +274,12 @@ impl ShadowCache {
             tr,
             bl,
             br,
-            edges,
+            edges: RingEdges {
+                top,
+                bottom,
+                left,
+                right,
+            },
         }
     }
 }
@@ -816,49 +837,67 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     );
                 };
 
-                draw_1x(renderer, ring.tl, x0 - pad, y0 - pad, corner_dim, corner_dim);
-                draw_1x(
-                    renderer,
-                    ring.tr,
-                    x0 + w_px as f32 - cf,
-                    y0 - pad,
-                    corner_dim,
-                    corner_dim,
-                );
-                draw_1x(
-                    renderer,
-                    ring.bl,
-                    x0 - pad,
-                    y0 + h_px as f32 - cf,
-                    corner_dim,
-                    corner_dim,
-                );
-                draw_1x(
-                    renderer,
-                    ring.br,
-                    x0 + w_px as f32 - cf,
-                    y0 + h_px as f32 - cf,
-                    corner_dim,
-                    corner_dim,
-                );
-                draw_1x(renderer, ring.edges.top, x0 + cf, y0 - pad, mid_w, strip_thick);
-                draw_1x(
-                    renderer,
-                    ring.edges.bottom,
-                    x0 + cf,
-                    y0 + h_px as f32 - 1.0,
-                    mid_w,
-                    strip_thick,
-                );
-                draw_1x(renderer, ring.edges.left, x0 - pad, y0 + cf, strip_thick, mid_h);
-                draw_1x(
-                    renderer,
-                    ring.edges.right,
-                    x0 + w_px as f32 - 1.0,
-                    y0 + cf,
-                    strip_thick,
-                    mid_h,
-                );
+                // Isolate the 8 border-ring pieces in a dedicated shadow layer bounded to the
+                // card's shadow halo so height/width changes coalesce into 1 unified damage rect
+                // instead of emitting scattered corner/edge rects in L[00].
+                let shadow_outer = Rectangle {
+                    x: x0 - pad,
+                    y: y0 - pad,
+                    width: w_px as f32 + pad * 2.0,
+                    height: h_px as f32 + pad * 2.0,
+                };
+                let shadow_layer_bounds = shadow_outer.intersection(viewport).unwrap_or(Rectangle {
+                    x: -10.0,
+                    y: -10.0,
+                    width: 1.0,
+                    height: 1.0,
+                });
+
+                renderer.with_layer(shadow_layer_bounds, |renderer| {
+                    draw_1x(renderer, ring.tl, x0 - pad, y0 - pad, corner_dim, corner_dim);
+                    draw_1x(
+                        renderer,
+                        ring.tr,
+                        x0 + w_px as f32 - cf,
+                        y0 - pad,
+                        corner_dim,
+                        corner_dim,
+                    );
+                    draw_1x(
+                        renderer,
+                        ring.bl,
+                        x0 - pad,
+                        y0 + h_px as f32 - cf,
+                        corner_dim,
+                        corner_dim,
+                    );
+                    draw_1x(
+                        renderer,
+                        ring.br,
+                        x0 + w_px as f32 - cf,
+                        y0 + h_px as f32 - cf,
+                        corner_dim,
+                        corner_dim,
+                    );
+                    draw_1x(renderer, ring.edges.top, x0 + cf, y0 - pad, mid_w, strip_thick);
+                    draw_1x(
+                        renderer,
+                        ring.edges.bottom,
+                        x0 + cf,
+                        y0 + h_px as f32 - 1.0,
+                        mid_w,
+                        strip_thick,
+                    );
+                    draw_1x(renderer, ring.edges.left, x0 - pad, y0 + cf, strip_thick, mid_h);
+                    draw_1x(
+                        renderer,
+                        ring.edges.right,
+                        x0 + w_px as f32 - 1.0,
+                        y0 + cf,
+                        strip_thick,
+                        mid_h,
+                    );
+                });
             } else {
                 let pad = params.pad;
                 let uses_half_scale = w_px + pad * 2 > 500 || h_px + pad * 2 > 500;
