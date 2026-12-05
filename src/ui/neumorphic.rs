@@ -292,7 +292,7 @@ pub(crate) fn small_shadow_for(
     bounds: Rectangle,
     radius: f32,
     kind: NeuKind,
-) -> Option<(adv_image::Handle, Rectangle)> {
+) -> Option<(adv_image::Handle, Rectangle, bool)> {
     let params = kind.shadow_params()?;
     let w_px = bounds.width.round().max(1.0) as u32;
     let h_px = bounds.height.round().max(1.0) as u32;
@@ -326,7 +326,7 @@ pub(crate) fn small_shadow_for(
         width: (w_px + pad * 2 + extra_x) as f32,
         height: (h_px + pad * 2 + extra_y) as f32,
     };
-    Some((handle, shadow_bounds))
+    Some((handle, shadow_bounds, uses_half_scale))
 }
 
 pub(crate) fn transparent_placeholder() -> adv_image::Handle {
@@ -974,13 +974,19 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     width: (w_px + pad * 2 + extra_x) as f32,
                     height: (h_px + pad * 2 + extra_y) as f32,
                 };
+                // 1:1 shadows at integer coordinates are bit-exact with Nearest (avoids slow 4-tap Bilinear).
+                let (filter_method, snap) = if uses_half_scale {
+                    (adv_image::FilterMethod::Linear, false)
+                } else {
+                    (adv_image::FilterMethod::Nearest, true)
+                };
                 renderer.draw_image(
                     adv_image::Image {
                         handle,
-                        filter_method: adv_image::FilterMethod::Linear,
+                        filter_method,
                         rotation: iced::Radians(0.0),
                         opacity: self.opacity,
-                        snap: false,
+                        snap,
                     },
                     shadow_bounds,
                 );

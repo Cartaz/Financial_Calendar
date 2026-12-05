@@ -274,14 +274,21 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                 } else {
                     NeuKind::RaisedSoft
                 };
-                if let Some((handle, shadow_bounds)) = small_shadow_for(surf, r, kind) {
+                if let Some((handle, shadow_bounds, uses_half_scale)) =
+                    small_shadow_for(surf, r, kind)
+                {
+                    let (filter_method, snap) = if uses_half_scale {
+                        (adv_image::FilterMethod::Linear, false)
+                    } else {
+                        (adv_image::FilterMethod::Nearest, true)
+                    };
                     renderer.draw_image(
                         adv_image::Image {
                             handle,
-                            filter_method: adv_image::FilterMethod::Linear,
+                            filter_method,
                             rotation: iced::Radians(0.0),
                             opacity: 1.0,
-                            snap: false,
+                            snap,
                         },
                         shadow_bounds,
                     );

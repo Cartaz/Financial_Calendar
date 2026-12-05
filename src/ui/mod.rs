@@ -1282,11 +1282,15 @@ impl FinancialCalendarApp {
             )
             .width(Length::Fill)
             .clip(true),
-            text(format!("{} eventi", self.view.rows.len()))
-                .size(13)
-                .line_height(LH_13)
-                .color(ThemeTokens::MUTED)
-                .wrapping(text::Wrapping::None),
+            container(
+                text(format!("{} eventi", self.view.rows.len()))
+                    .size(13)
+                    .line_height(LH_13)
+                    .color(ThemeTokens::MUTED)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fixed(76.0))
+            .align_x(Horizontal::Right),
             self.neu_btn(
                 "CSV",
                 32.0,
