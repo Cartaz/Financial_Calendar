@@ -3,6 +3,7 @@
 mod header;
 mod log_view;
 mod neumorphic;
+mod present_epoch;
 mod styles;
 mod table;
 
@@ -32,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use self::header::TableHeader;
 use self::log_view::VirtualLogView;
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
+use self::present_epoch::PresentEpoch;
 use self::table::VirtualTable;
 
 /// Exact Qt `QFontMetrics` integer line heights for Noto Sans so every row, header,
@@ -53,9 +55,7 @@ use crate::core::constants::{
 };
 use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
-use crate::core::models::{
-    ActiveSource, CalendarEvent, CalendarSource, DataOrigin, QuickRange,
-};
+use crate::core::models::{ActiveSource, CalendarEvent, CalendarSource, DataOrigin, QuickRange};
 use crate::core::notification_policy::NotificationPolicy;
 use crate::core::settings::{SettingsStore, normalize_selected_date};
 use crate::core::timezones::{format_utc_python_iso, resolve_timezone, validate_timezone};
@@ -156,6 +156,8 @@ pub struct FinancialCalendarApp {
 
     selected_row: Option<usize>,
     table_coalesce_rev: u64,
+    /// Bumped on overlay toggles; see `present_epoch`.
+    present_epoch: u32,
     focused_header: Option<usize>,
     dragging_header: Option<usize>,
     drag_target_header: Option<usize>,
@@ -284,6 +286,7 @@ impl FinancialCalendarApp {
             view,
             selected_row: None,
             table_coalesce_rev: 1,
+            present_epoch: 0,
             focused_header: None,
             dragging_header: None,
             drag_target_header: None,
@@ -694,9 +697,7 @@ impl FinancialCalendarApp {
                 Task::none()
             }
             Message::SelectRow(idx) => {
-                let distant = self
-                    .selected_row
-                    .is_some_and(|prev| prev.abs_diff(idx) > 1);
+                let distant = self.selected_row.is_some_and(|prev| prev.abs_diff(idx) > 1);
                 if self.selected_row != Some(idx) {
                     self.selected_row = Some(idx);
                     if distant {
@@ -707,6 +708,7 @@ impl FinancialCalendarApp {
             }
             Message::ToggleLogs => {
                 self.show_logs = !self.show_logs;
+                self.present_epoch = self.present_epoch.wrapping_add(1);
                 Task::none()
             }
             Message::CopyLogs => {
@@ -719,12 +721,18 @@ impl FinancialCalendarApp {
             Message::OpenSettings => {
                 self.settings_tz_draft = self.settings.data.timezone_name.clone();
                 self.settings_date_draft = self.settings.data.selected_date.clone();
+                if !self.show_settings {
+                    self.present_epoch = self.present_epoch.wrapping_add(1);
+                }
                 self.show_settings = true;
                 Task::none()
             }
             Message::CloseSettings => {
                 let tz_task = self.commit_settings_tz();
                 let date_task = self.commit_settings_date();
+                if self.show_settings {
+                    self.present_epoch = self.present_epoch.wrapping_add(1);
+                }
                 self.show_settings = false;
                 Task::batch([tz_task, date_task])
             }
@@ -1375,11 +1383,12 @@ impl FinancialCalendarApp {
 
         // Always keep `Stack` as root so toggling the settings modal preserves child[0]'s
         // widget Tree instead of destroying/re-shaping all base text layers (6 -> 1 damage rect).
-        if self.show_settings {
+        let root: Element<'_, Message> = if self.show_settings {
             stack![base, self.view_settings_modal()].into()
         } else {
             stack![base].into()
-        }
+        };
+        PresentEpoch::new(root, self.present_epoch).into()
     }
 
     fn view_table_card(&self) -> Element<'_, Message> {
