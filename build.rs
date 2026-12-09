@@ -1,4 +1,4 @@
-//! Pre-rasterizes the 39 22x16 country flags and 7x4 dropdown chevron at build time
+//! Pre-rasterizes the 38 22x16 country flags and 7x4 dropdown chevron at build time
 //! using `resvg` with `default-features = false` (no system font scanning), eliminating
 //! `usvg::fontdb::Database::load_system_fonts()` (~5-10 MB idle RAM and startup scan)
 //! and runtime SVG parsing/eviction from the production binary.
@@ -50,46 +50,67 @@ const FLAGS: &[(&str, &str)] = &[
     ("RON", "ro.svg"),
 ];
 
-fn rasterize_svg_straight_rgba(svg_bytes: &[u8], width: u32, height: u32) -> Vec<u8> {
+/// Rasterizes `svg_bytes` into a `box_w`x`box_h` straight-alpha RGBA buffer, reproducing
+/// exactly what `iced::widget::svg` (default `ContentFit::Contain`) drew at runtime with the
+/// `iced_tiny_skia` 0.13 vector pipeline: the content is fitted and centered inside the box,
+/// truncated to whole pixels for both size and position, and rendered with the same scale.
+fn rasterize_svg_contain(svg_bytes: &[u8], box_w: u32, box_h: u32) -> Vec<u8> {
     let options = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &options).expect("valid embedded SVG");
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).expect("valid pixmap size");
 
+    // `Renderer::measure_svg` -> integer viewport dimensions.
+    let content_w = tree.size().width() as u32 as f32;
+    let content_h = tree.size().height() as u32 as f32;
+    let (bw, bh) = (box_w as f32, box_h as f32);
+
+    // `ContentFit::Contain::fit`.
+    let (fit_w, fit_h) = if bw / bh > content_w / content_h {
+        (content_w * bh / content_h, bh)
+    } else {
+        (bw, content_h * bw / content_w)
+    };
+    // Centered drawing bounds; `vector::Cache::draw` truncates both position and size.
+    let off_x = ((bw - fit_w) / 2.0) as u32;
+    let off_y = ((bh - fit_h) / 2.0) as u32;
+    let (raster_w, raster_h) = (fit_w as u32, fit_h as u32);
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(raster_w, raster_h).expect("valid pixmap size");
     let tree_size = tree.size().to_int_size();
-    let target_size = if width > height {
-        tree_size.scale_to_width(width)
+    let target_size = if raster_w > raster_h {
+        tree_size.scale_to_width(raster_w)
     } else {
-        tree_size.scale_to_height(height)
+        tree_size.scale_to_height(raster_h)
     };
-    let transform = if let Some(target_size) = target_size {
-        let ts = tree_size.to_size();
-        let target = target_size.to_size();
-        resvg::tiny_skia::Transform::from_scale(
-            target.width() / ts.width(),
-            target.height() / ts.height(),
-        )
-    } else {
-        resvg::tiny_skia::Transform::default()
+    let transform = match target_size {
+        Some(target) => {
+            let (ts, target) = (tree_size.to_size(), target.to_size());
+            resvg::tiny_skia::Transform::from_scale(
+                target.width() / ts.width(),
+                target.height() / ts.height(),
+            )
+        }
+        None => resvg::tiny_skia::Transform::default(),
     };
-
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Unpremultiply tiny-skia's premultiplied RGBA into straight RGBA for `iced::advanced::image::Handle::from_rgba`.
-    let premul = pixmap.data();
-    let mut straight = vec![0u8; premul.len()];
-    for (src, dst) in premul.chunks_exact(4).zip(straight.chunks_exact_mut(4)) {
-        let a = src[3];
-        if a == 0 {
-            dst.copy_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            dst.copy_from_slice(src);
-        } else {
+    // Place the premultiplied raster inside the transparent box, then unpremultiply into the
+    // straight RGBA expected by `iced::advanced::image::Handle::from_rgba`.
+    let mut straight = vec![0u8; (box_w * box_h * 4) as usize];
+    let src = pixmap.data();
+    for y in 0..raster_h.min(box_h - off_y) {
+        for x in 0..raster_w.min(box_w - off_x) {
+            let si = ((y * raster_w + x) * 4) as usize;
+            let di = (((y + off_y) * box_w + (x + off_x)) * 4) as usize;
+            let a = src[si + 3];
+            if a == 0 {
+                continue;
+            }
             let af = u32::from(a);
             let unpremul = |c: u8| -> u8 { ((u32::from(c) * 255 + af / 2) / af).min(255) as u8 };
-            dst[0] = unpremul(src[0]);
-            dst[1] = unpremul(src[1]);
-            dst[2] = unpremul(src[2]);
-            dst[3] = a;
+            straight[di] = unpremul(src[si]);
+            straight[di + 1] = unpremul(src[si + 1]);
+            straight[di + 2] = unpremul(src[si + 2]);
+            straight[di + 3] = a;
         }
     }
     straight
@@ -104,7 +125,7 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let flags_dir = Path::new(&manifest_dir).join("assets/flags");
 
-    let chevron_rgba = rasterize_svg_straight_rgba(CHEVRON_SVG, 7, 4);
+    let chevron_rgba = rasterize_svg_contain(CHEVRON_SVG, 7, 4);
     fs::write(out_path.join("chevron_7x4.rgba"), &chevron_rgba).expect("write chevron rgba");
 
     let mut code = String::new();
@@ -117,7 +138,7 @@ fn main() {
     for &(country, filename) in FLAGS {
         let svg_path = flags_dir.join(filename);
         let svg_bytes = fs::read(&svg_path).expect("read flag svg");
-        let rgba = rasterize_svg_straight_rgba(&svg_bytes, 22, 16);
+        let rgba = rasterize_svg_contain(&svg_bytes, 22, 16);
         let bin_name = format!("flag_{}.rgba", country.to_ascii_lowercase());
         fs::write(out_path.join(&bin_name), &rgba).expect("write flag rgba");
         code.push_str(&format!(
