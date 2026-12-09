@@ -837,5 +837,12 @@ mod tests {
         assert!(try_parse_utc("0001-01-01T00:00:00Z").is_some());
         assert!(try_parse_utc("9999-12-30T21:59:59+00:00").is_some());
         assert!(try_parse_utc("0000-12-31T23:59:59Z").is_none());
+        // `as_second` truncates toward zero: fractional instants in year 0 must still fail.
+        assert!(try_parse_utc("0000-12-31T23:59:59.5Z").is_none());
+        assert!(try_parse_utc("0001-01-01T00:00:00.5Z").is_some());
+        assert!(try_parse_utc("+10000-01-01T00:00:00Z").is_none());
+        assert!(
+            crate::core::timezones::normalize_iso_to_utc("0000-12-31T23:59:59.25Z", "x").is_err()
+        );
     }
 }

@@ -4,15 +4,22 @@
 //! (A -> B -> A) within the buffer age therefore left the modal or the log drawer on screen.
 //! (Fixed upstream in iced 0.14, which always presents.)
 //!
-//! `PresentEpoch` wraps the root and emits an empty 1x1 layer at the window origin whose width encodes an epoch that
-//! changes on every overlay toggle. The tiny bounds change guarantees non-empty damage, so the
-//! frame is presented; the rest of the reused buffer already matches the current frame because
-//! damage is always computed against that buffer's own contents.
+//! The same happens when an iced overlay (pick_list menu, tooltip) is dismissed without any
+//! application message.
+//!
+//! `PresentEpoch` wraps the root and emits an empty 1x1 layer at the window origin whose width
+//! encodes an epoch. The epoch lives in the widget's own tree state and advances whenever the
+//! caller's overlay `signature` changes or a child overlay opens, so no toggle path can forget
+//! it. The tiny bounds change guarantees non-empty damage, so the frame is presented; the rest
+//! of the reused buffer already matches the current frame because damage is always computed
+//! against that buffer's own contents.
+
+use std::cell::Cell;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
 use iced::advanced::renderer;
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, event, mouse};
 
@@ -20,19 +27,43 @@ use iced::{Element, Event, Length, Rectangle, Size, Vector, event, mouse};
 /// the epoch layer.
 pub struct PresentEpoch<'a, Message> {
     content: Element<'a, Message>,
-    epoch: u32,
+    signature: u64,
 }
 
 impl<'a, Message> PresentEpoch<'a, Message> {
-    pub fn new(content: impl Into<Element<'a, Message>>, epoch: u32) -> Self {
+    /// `signature` encodes the app-level overlay state (e.g. modal/drawer visibility); any
+    /// change to it advances the epoch.
+    pub fn new(content: impl Into<Element<'a, Message>>, signature: u64) -> Self {
         Self {
             content: content.into(),
-            epoch,
+            signature,
         }
     }
 }
 
+#[derive(Default)]
+struct EpochState {
+    /// `draw` only gets `&Tree`, hence the cells.
+    signature: Cell<Option<u64>>,
+    epoch: Cell<u32>,
+    overlay_open: bool,
+}
+
+impl EpochState {
+    fn bump(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+}
+
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for PresentEpoch<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<EpochState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(EpochState::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -131,7 +162,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for PresentEpoch<'_, 
             cursor,
             viewport,
         );
-        let width = 1.0 + (self.epoch % 4096) as f32 / 4096.0;
+        let state = tree.state.downcast_ref::<EpochState>();
+        if state.signature.get() != Some(self.signature) {
+            state.signature.set(Some(self.signature));
+            state.bump();
+        }
+        let width = 1.0 + (state.epoch.get() % 4096) as f32 / 4096.0;
         renderer.with_layer(
             Rectangle {
                 x: 0.0,
@@ -150,9 +186,21 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for PresentEpoch<'_, 
         renderer: &iced::Renderer,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        self.content
-            .as_widget_mut()
-            .overlay(&mut tree.children[0], layout, renderer, translation)
+        let Tree {
+            state, children, ..
+        } = tree;
+        let overlay =
+            self.content
+                .as_widget_mut()
+                .overlay(&mut children[0], layout, renderer, translation);
+        // Advance on every open so the frame after the overlay closes differs from the one
+        // before it opened.
+        let state = state.downcast_mut::<EpochState>();
+        if overlay.is_some() && !state.overlay_open {
+            state.bump();
+        }
+        state.overlay_open = overlay.is_some();
+        overlay
     }
 }
 

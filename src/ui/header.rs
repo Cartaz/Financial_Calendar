@@ -149,10 +149,13 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
         let state = tree.state.downcast_mut::<HeaderState>();
 
         match event {
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                let new_col = visible
-                    .filter(|v| v.contains(position))
-                    .and_then(|_| self.hit_col(bounds, position));
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // The header lives inside the horizontal Scrollable, which translates `cursor`
+                // but forwards the event's raw window `position` untouched.
+                let new_col = cursor
+                    .position()
+                    .filter(|&p| visible.is_some_and(|v| v.contains(p)))
+                    .and_then(|p| self.hit_col(bounds, p));
                 if new_col != state.hovered_col {
                     state.hovered_col = new_col;
                     if let Some(idx) = new_col {

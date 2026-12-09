@@ -156,8 +156,6 @@ pub struct FinancialCalendarApp {
 
     selected_row: Option<usize>,
     table_coalesce_rev: u64,
-    /// Bumped on overlay toggles; see `present_epoch`.
-    present_epoch: u32,
     focused_header: Option<usize>,
     dragging_header: Option<usize>,
     drag_target_header: Option<usize>,
@@ -286,7 +284,6 @@ impl FinancialCalendarApp {
             view,
             selected_row: None,
             table_coalesce_rev: 1,
-            present_epoch: 0,
             focused_header: None,
             dragging_header: None,
             drag_target_header: None,
@@ -708,7 +705,6 @@ impl FinancialCalendarApp {
             }
             Message::ToggleLogs => {
                 self.show_logs = !self.show_logs;
-                self.present_epoch = self.present_epoch.wrapping_add(1);
                 Task::none()
             }
             Message::CopyLogs => {
@@ -721,18 +717,12 @@ impl FinancialCalendarApp {
             Message::OpenSettings => {
                 self.settings_tz_draft = self.settings.data.timezone_name.clone();
                 self.settings_date_draft = self.settings.data.selected_date.clone();
-                if !self.show_settings {
-                    self.present_epoch = self.present_epoch.wrapping_add(1);
-                }
                 self.show_settings = true;
                 Task::none()
             }
             Message::CloseSettings => {
                 let tz_task = self.commit_settings_tz();
                 let date_task = self.commit_settings_date();
-                if self.show_settings {
-                    self.present_epoch = self.present_epoch.wrapping_add(1);
-                }
                 self.show_settings = false;
                 Task::batch([tz_task, date_task])
             }
@@ -1296,7 +1286,11 @@ impl FinancialCalendarApp {
                     .color(ThemeTokens::MUTED)
                     .wrapping(text::Wrapping::None),
             )
-            .width(Length::Fixed(76.0))
+            // Fixed width keeps the toolbar layout stable while counts change; it only grows
+            // (one 13px digit advance per extra digit) for counts of 10000 or more.
+            .width(Length::Fixed(
+                76.0 + 8.0 * self.view.rows.len().to_string().len().saturating_sub(4) as f32,
+            ))
             .align_x(Horizontal::Right),
             self.neu_btn(
                 "CSV",
@@ -1388,7 +1382,8 @@ impl FinancialCalendarApp {
         } else {
             stack![base].into()
         };
-        PresentEpoch::new(root, self.present_epoch).into()
+        let overlay_signature = u64::from(self.show_settings) | (u64::from(self.show_logs) << 1);
+        PresentEpoch::new(root, overlay_signature).into()
     }
 
     fn view_table_card(&self) -> Element<'_, Message> {

@@ -236,7 +236,7 @@ impl ShadowCache {
             kind,
         };
         if !self.wide_caps.contains_key(&cap_key)
-            && self.wide_caps.len() > self.max_wide_entries
+            && self.wide_caps.len() >= self.max_wide_entries
             && let Some(oldest_key) = self
                 .wide_caps
                 .iter()
@@ -1663,7 +1663,7 @@ mod tests {
         for h in 45..=160u32 {
             let _ = cache.get_or_build_wide(600, h, (r * 10.0) as u16, NeuKind::RaisedSoft, p);
         }
-        assert!(cache.wide_caps.len() <= cache.max_wide_entries + 1);
+        assert!(cache.wide_caps.len() <= cache.max_wide_entries);
         assert!(cache.wide_map.len() <= cache.max_wide_entries);
     }
 

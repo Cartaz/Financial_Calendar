@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
@@ -33,6 +34,10 @@ struct TableState {
     scrollbar_drag_start: Option<(f32, f32)>, // (cursor_y, initial_scroll_y)
     last_coalesce_sig: Cell<(u64, u32, u32)>, // (coalesce_rev, scroll_y_bits, viewport_x_bits)
     parity: Cell<u8>,
+    /// Wheel transaction mirroring iced's `Scrollable`: right after a wheel scroll, further
+    /// wheel events stay captured even at the ends, so momentum cannot spill into the outer
+    /// horizontal `Scrollable` (which turns vertical wheel lines into sideways movement).
+    last_scrolled: Option<Instant>,
 }
 
 impl TableState {
@@ -173,6 +178,23 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
         let state = tree.state.downcast_mut::<TableState>();
         state.clamp(self.rows.len(), bounds.height);
 
+        if let Some(last) = state.last_scrolled {
+            let ends_transaction = match &event {
+                Event::Mouse(
+                    mouse::Event::ButtonPressed(_)
+                    | mouse::Event::ButtonReleased(_)
+                    | mouse::Event::CursorLeft,
+                ) => true,
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    last.elapsed() > Duration::from_millis(100)
+                }
+                _ => last.elapsed() > Duration::from_millis(1500),
+            };
+            if ends_transaction {
+                state.last_scrolled = None;
+            }
+        }
+
         let sb = state.scrollbar_rect(visible, self.rows.len());
 
         match event {
@@ -191,9 +213,14 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 let max_s = state.max_scroll(self.rows.len(), bounds.height);
                 state.scroll_y = (prev + dy).clamp(0.0, max_s);
                 if (state.scroll_y - prev).abs() > f32::EPSILON {
+                    state.last_scrolled = Some(Instant::now());
                     return iced::event::Status::Captured;
                 }
-                iced::event::Status::Ignored
+                if state.last_scrolled.is_some() {
+                    iced::event::Status::Captured
+                } else {
+                    iced::event::Status::Ignored
+                }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some((start_y, start_scroll)) = state.scrollbar_drag_start

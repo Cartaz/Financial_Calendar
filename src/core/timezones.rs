@@ -119,10 +119,15 @@ pub fn try_parse_utc(value: &str) -> Option<Timestamp> {
         return None;
     }
     let ts = text.parse::<Timestamp>().ok()?;
+    in_utc_year_range(ts).then_some(ts)
+}
+
+/// UTC year in `1..=9999`. `as_second` truncates toward zero, so a fractional instant just
+/// before year 1 (negative nanoseconds at the lower bound) must be rejected explicitly.
+fn in_utc_year_range(ts: Timestamp) -> bool {
     let sec = ts.as_second();
-    (MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS)
-        .contains(&sec)
-        .then_some(ts)
+    (MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS).contains(&sec)
+        && !(sec == MIN_UTC_YEAR_1_SECS && ts.subsec_nanosecond() < 0)
 }
 
 pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, TimeError> {
@@ -135,8 +140,7 @@ pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, 
             "{field_name} non valido o privo di timezone esplicita: {text}"
         ))
     })?;
-    let sec = ts.as_second();
-    if !(MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS).contains(&sec) {
+    if !in_utc_year_range(ts) {
         return Err(TimeError::Invalid(format!(
             "{field_name} fuori intervallo UTC (1..=9999): {text}"
         )));
