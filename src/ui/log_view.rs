@@ -131,15 +131,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let Some((start_y, start_scroll)) = state.scrollbar_drag_start {
-                    if let Some((rail, scroller)) = state.scrollbar_rect(bounds, self.entries.len())
-                    {
-                        let track = (rail.height - scroller.height).max(1.0);
-                        let max_s = state.max_scroll(self.entries.len(), bounds.height);
-                        let delta_y = position.y - start_y;
-                        state.scroll_y = (start_scroll + (delta_y / track) * max_s).clamp(0.0, max_s);
-                        return iced::event::Status::Captured;
-                    }
+                if let Some((start_y, start_scroll)) = state.scrollbar_drag_start
+                    && let Some((rail, scroller)) = state.scrollbar_rect(bounds, self.entries.len())
+                {
+                    let track = (rail.height - scroller.height).max(1.0);
+                    let max_s = state.max_scroll(self.entries.len(), bounds.height);
+                    let delta_y = position.y - start_y;
+                    state.scroll_y = (start_scroll + (delta_y / track) * max_s).clamp(0.0, max_s);
+                    return iced::event::Status::Captured;
                 }
                 let over_sb = state
                     .scrollbar_rect(bounds, self.entries.len())
@@ -149,26 +148,24 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(pos) = cursor.position() {
-                    if let Some((rail, scroller)) = state.scrollbar_rect(bounds, self.entries.len())
-                    {
-                        if rail.contains(pos) {
-                            if !scroller.contains(pos) {
-                                let track = (rail.height - scroller.height).max(1.0);
-                                let rel = (pos.y - rail.y - scroller.height * 0.5).clamp(0.0, track);
-                                let max_s = state.max_scroll(self.entries.len(), bounds.height);
-                                state.scroll_y = (rel / track) * max_s;
-                            }
-                            state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
-                            return iced::event::Status::Captured;
-                        }
+                if let Some(pos) = cursor.position()
+                    && let Some((rail, scroller)) = state.scrollbar_rect(bounds, self.entries.len())
+                    && rail.contains(pos)
+                {
+                    if !scroller.contains(pos) {
+                        let track = (rail.height - scroller.height).max(1.0);
+                        let rel = (pos.y - rail.y - scroller.height * 0.5).clamp(0.0, track);
+                        let max_s = state.max_scroll(self.entries.len(), bounds.height);
+                        state.scroll_y = (rel / track) * max_s;
                     }
-                }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.scrollbar_drag_start.take().is_some() {
+                    state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
                     return iced::event::Status::Captured;
                 }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if state.scrollbar_drag_start.take().is_some() =>
+            {
+                return iced::event::Status::Captured;
             }
             _ => {}
         }
@@ -188,13 +185,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
         if state.scrollbar_drag_start.is_some() {
             return mouse::Interaction::Grabbing;
         }
-        if let Some(pos) = cursor.position() {
-            if state
+        if let Some(pos) = cursor.position()
+            && state
                 .scrollbar_rect(layout.bounds(), self.entries.len())
                 .is_some_and(|(rail, _)| rail.contains(pos))
-            {
-                return mouse::Interaction::Pointer;
-            }
+        {
+            return mouse::Interaction::Pointer;
         }
         mouse::Interaction::default()
     }
@@ -227,15 +223,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
             .clamp(0.0, state.max_scroll(count, bounds.height));
 
         let first = (scroll_y / LINE_HEIGHT).floor().max(0.0) as usize;
-        let last = (((scroll_y + visible.height) / LINE_HEIGHT).ceil().max(0.0) as usize + 1)
-            .min(count);
+        let last =
+            (((scroll_y + visible.height) / LINE_HEIGHT).ceil().max(0.0) as usize + 1).min(count);
 
         let font = Font::with_name(ThemeTokens::FONT_NAME);
         let text_w = (bounds.width - SCROLLBAR_WIDTH - 2.0).max(20.0);
 
         renderer.with_layer(visible, |renderer| {
-            for idx in first..last {
-                let entry = &self.entries[idx];
+            for (idx, entry) in self.entries.iter().enumerate().take(last).skip(first) {
                 let y = bounds.y + (idx as f32) * LINE_HEIGHT - scroll_y;
                 let col = if entry.level == "ERROR" {
                     ThemeTokens::ACCENT

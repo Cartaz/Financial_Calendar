@@ -172,15 +172,14 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                     return iced::event::Status::Captured;
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if self.dragging_header.is_some()
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if (self.dragging_header.is_some()
                     || cursor
                         .position()
-                        .is_some_and(|p| visible.is_some_and(|v| v.contains(p)))
-                {
-                    shell.publish((self.on_drag_end)());
-                    return iced::event::Status::Captured;
-                }
+                        .is_some_and(|p| visible.is_some_and(|v| v.contains(p)))) =>
+            {
+                shell.publish((self.on_drag_end)());
+                return iced::event::Status::Captured;
             }
             _ => {}
         }
@@ -198,7 +197,9 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
         if let Some(pos) = cursor.position()
-            && bounds.intersection(viewport).is_some_and(|v| v.contains(pos))
+            && bounds
+                .intersection(viewport)
+                .is_some_and(|v| v.contains(pos))
             && self.hit_col(bounds, pos).is_some()
         {
             return mouse::Interaction::Pointer;

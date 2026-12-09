@@ -14,7 +14,7 @@ use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
 use iced::{
     Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow,
-    Size, Vector, mouse,
+    Size, mouse,
 };
 use suite_ui::theme::ThemeTokens;
 
@@ -196,14 +196,14 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 iced::event::Status::Ignored
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some((start_y, start_scroll)) = state.scrollbar_drag_start {
-                    if let (Some(pos), Some((_, scroller))) = (cursor.position(), sb) {
-                        let travel = (visible.height - scroller.height).max(1.0);
-                        let max_s = state.max_scroll(self.rows.len(), bounds.height);
-                        let delta_y = pos.y - start_y;
-                        state.scroll_y = (start_scroll + (delta_y / travel) * max_s).clamp(0.0, max_s);
-                        return iced::event::Status::Captured;
-                    }
+                if let Some((start_y, start_scroll)) = state.scrollbar_drag_start
+                    && let (Some(pos), Some((_, scroller))) = (cursor.position(), sb)
+                {
+                    let travel = (visible.height - scroller.height).max(1.0);
+                    let max_s = state.max_scroll(self.rows.len(), bounds.height);
+                    let delta_y = pos.y - start_y;
+                    state.scroll_y = (start_scroll + (delta_y / travel) * max_s).clamp(0.0, max_s);
+                    return iced::event::Status::Captured;
                 }
                 state.scrollbar_hovered = sb.is_some_and(|(rail, _)| cursor.is_over(rail));
                 iced::event::Status::Ignored
@@ -216,20 +216,20 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 let Some(pos) = cursor.position_over(visible) else {
                     return iced::event::Status::Ignored;
                 };
-                if let Some((rail, scroller)) = sb {
-                    if rail.contains(pos) {
-                        if scroller.contains(pos) {
-                            state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
-                        } else {
-                            let travel = (visible.height - scroller.height).max(1.0);
-                            let max_s = state.max_scroll(self.rows.len(), bounds.height);
-                            let target = ((pos.y - visible.y - scroller.height * 0.5) / travel)
-                                .clamp(0.0, 1.0);
-                            state.scroll_y = target * max_s;
-                            state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
-                        }
-                        return iced::event::Status::Captured;
+                if let Some((rail, scroller)) = sb
+                    && rail.contains(pos)
+                {
+                    if scroller.contains(pos) {
+                        state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
+                    } else {
+                        let travel = (visible.height - scroller.height).max(1.0);
+                        let max_s = state.max_scroll(self.rows.len(), bounds.height);
+                        let target =
+                            ((pos.y - visible.y - scroller.height * 0.5) / travel).clamp(0.0, 1.0);
+                        state.scroll_y = target * max_s;
+                        state.scrollbar_drag_start = Some((pos.y, state.scroll_y));
                     }
+                    return iced::event::Status::Captured;
                 }
                 if pos.x <= bounds.x + self.table_w {
                     let rel_y = (pos.y - bounds.y) + state.scroll_y;
@@ -536,6 +536,3 @@ impl<'a, Message: 'a> From<VirtualTable<'a, Message>> for Element<'a, Message> {
         Self::new(table)
     }
 }
-
-#[allow(dead_code)]
-fn _keep_imports(_: Vector) {}
