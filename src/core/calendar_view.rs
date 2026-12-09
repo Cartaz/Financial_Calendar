@@ -165,12 +165,10 @@ fn natural_key(value: &str) -> Vec<NaturalPart> {
         if cur.is_empty() {
             return;
         }
-        if digits {
-            if let Ok(n) = cur.parse::<u128>() {
-                parts.push(NaturalPart::Num(n));
-                cur.clear();
-                return;
-            }
+        if digits && let Ok(n) = cur.parse::<u128>() {
+            parts.push(NaturalPart::Num(n));
+            cur.clear();
+            return;
         }
         if cur.is_ascii() {
             cur.make_ascii_lowercase();
@@ -226,6 +224,12 @@ fn parse_economic_numeric_regex(value: &str) -> Option<f64> {
     Some(if res == 0.0 { 0.0 } else { res })
 }
 
+/// ASCII subset of the regex `\\s` class (`is_ascii_whitespace` lacks vertical tab `\\x0B`).
+#[inline]
+fn is_regex_ascii_space(b: u8) -> bool {
+    b == b' ' || (b'\t'..=b'\r').contains(&b)
+}
+
 /// Parse the signed magnitude of an economic value (`-0.5%`, `9.5K`, `-$1.2B`, `5e-05`, `−0.5%`, `25bps`, `3Bcf`).
 pub fn parse_economic_numeric(value: &str) -> Option<f64> {
     if value.is_empty() || !value.bytes().any(|b| b.is_ascii_digit()) {
@@ -252,19 +256,27 @@ pub fn parse_economic_numeric(value: &str) -> Option<f64> {
             idx += 3;
             continue;
         }
-        // Fallback to regex only if non-ASCII whitespace might exist
-        if b >= 0x80
-            && !(b == 0xE2
-                && idx + 2 < bytes.len()
-                && bytes[idx + 1] == 0x82
-                && bytes[idx + 2] == 0xAC)
-            && !(b == 0xC2 && idx + 1 < bytes.len() && (bytes[idx + 1] == 0xA3 || bytes[idx + 1] == 0xA5))
+        // Copy the currency symbols the pattern understands (`€` = E2 82 AC, `£`/`¥` = C2 A3/A5)
+        // whole; any other non-ASCII byte (Unicode digits/whitespace) is left to the regex.
+        let symbol_len = if b == 0xE2
+            && idx + 2 < bytes.len()
+            && bytes[idx + 1] == 0x82
+            && bytes[idx + 2] == 0xAC
         {
+            3
+        } else if b == 0xC2
+            && idx + 1 < bytes.len()
+            && (bytes[idx + 1] == 0xA3 || bytes[idx + 1] == 0xA5)
+        {
+            2
+        } else if b >= 0x80 {
             return parse_economic_numeric_regex(value);
-        }
-        buf[n] = b;
-        n += 1;
-        idx += 1;
+        } else {
+            1
+        };
+        buf[n..n + symbol_len].copy_from_slice(&bytes[idx..idx + symbol_len]);
+        n += symbol_len;
+        idx += symbol_len;
     }
 
     let s = &buf[..n];
@@ -278,7 +290,7 @@ pub fn parse_economic_numeric(value: &str) -> Option<f64> {
             neg = true;
             p += 1;
         }
-        while p < n && s[p].is_ascii_whitespace() {
+        while p < n && is_regex_ascii_space(s[p]) {
             p += 1;
         }
         if p < n {
@@ -290,7 +302,7 @@ pub fn parse_economic_numeric(value: &str) -> Option<f64> {
                 p += 2; // £ / ¥
             }
         }
-        while p < n && s[p].is_ascii_whitespace() {
+        while p < n && is_regex_ascii_space(s[p]) {
             p += 1;
         }
 
@@ -348,7 +360,7 @@ pub fn parse_economic_numeric(value: &str) -> Option<f64> {
             base = -base;
         }
 
-        while p < n && s[p].is_ascii_whitespace() {
+        while p < n && is_regex_ascii_space(s[p]) {
             p += 1;
         }
         let mult = if p < n && matches!(s[p], b'K' | b'M' | b'B' | b'T') {
@@ -564,7 +576,7 @@ pub fn build_calendar_view(
         String::with_capacity(128)
     };
     let mut rows = Vec::with_capacity(events.len());
-    for (ev, ts) in events.into_iter().zip(timestamps.into_iter()) {
+    for (ev, ts) in events.into_iter().zip(timestamps) {
         let seconds = ts.map(|t| t.duration_since(now).as_secs_f64());
 
         if quick_range == QuickRange::Next24 {
@@ -597,7 +609,10 @@ pub fn build_calendar_view(
         let dup = if groups.is_empty() {
             String::new()
         } else {
-            groups.get(&event_identity(&ev)).cloned().unwrap_or_default()
+            groups
+                .get(&event_identity(&ev))
+                .cloned()
+                .unwrap_or_default()
         };
 
         rows.push(ViewRow {
@@ -800,6 +815,17 @@ mod tests {
             "-0.0",
             "3.4T",
             "3.4Tx",
+            "-\u{0B}5",
+            "5\u{0B}K",
+            "€12.5M",
+            "-€ 3K",
+            "£",
+            "¥ x 7",
+            "€",
+            "1€",
+            "−€2.5B",
+            "١٢",
+            "12\u{00A0}K",
         ];
         for c in cases {
             assert_eq!(

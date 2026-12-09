@@ -195,10 +195,8 @@ pub fn build_duplicate_groups(events: &[CalendarEvent]) -> HashMap<EventIdentity
     if events.len() < 2 {
         return HashMap::new();
     }
-    let timestamps: Vec<Option<Timestamp>> = events
-        .iter()
-        .map(|ev| try_parse_utc(&ev.utc_dt))
-        .collect();
+    let timestamps: Vec<Option<Timestamp>> =
+        events.iter().map(|ev| try_parse_utc(&ev.utc_dt)).collect();
     build_duplicate_groups_with_ts(events, &timestamps)
 }
 
