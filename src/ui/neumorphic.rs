@@ -132,8 +132,8 @@ struct WideCaps {
     cap_w: u32,
     full_h: u32,
     pad: u32,
-    left_cap: Vec<u8>,   // cap_w * full_h * 4
-    right_cap: Vec<u8>,  // cap_w * full_h * 4
+    left_cap: Vec<u8>,        // cap_w * full_h * 4
+    right_cap: Vec<u8>,       // cap_w * full_h * 4
     center_col: Vec<[u8; 4]>, // full_h pixels
 }
 
@@ -149,6 +149,8 @@ struct RingEdges {
 struct RingShadow {
     corner_inset: u32,
     pad: u32,
+    /// Columns removed from the left of `tl`/`bl` (they start at `x0 - pad + crop_left`).
+    crop_left: u32,
     tl: adv_image::Handle,
     tr: adv_image::Handle,
     bl: adv_image::Handle,
@@ -159,12 +161,16 @@ struct RingShadow {
 struct ShadowCache {
     /// Fixed-size small controls (`<= 240px` or height `<= 44px`): never evicted by window resize.
     full_map: HashMap<FullCacheKey, (u64, adv_image::Handle)>,
-    /// Width-independent caps + center profile for resizable wide controls (`w > 240`, `44 < h <= 160`).
-    wide_caps: HashMap<WideCapKey, WideCaps>,
+    /// Width-independent caps + center profile for resizable wide controls (`w > 240`, `44 < h <= 160`),
+    /// LRU-bounded so height changes (e.g. the log pane following window height) cannot grow it.
+    wide_caps: HashMap<WideCapKey, (u64, WideCaps)>,
     /// 1:1 assembled wide-control shadows, strictly bounded to 3 entries (~510 KB max even under resize).
     wide_map: HashMap<WideCacheKey, (u64, adv_image::Handle)>,
     /// Size-independent corners + 1D edge profiles for large panels (typically 1 entry = ~55 KB).
     ring_corners: HashMap<CornerKey, RingCorners>,
+    /// Left-cropped TL/BL corners for panels whose shadow starts left of the window edge
+    /// (tiny-skia 0.11 bleeds one extra column when a pixmap is drawn at a negative x).
+    ring_cropped: HashMap<(CornerKey, u32), (adv_image::Handle, adv_image::Handle)>,
     /// 1:1 horizontal/vertical edge strips for large panels, keyed independently by width or height
     /// (bounded to 2 entries each, ~0.7 MB max) so vertical-only resizes reuse horizontal strips.
     h_edges: HashMap<DimEdgeKey, (u64, adv_image::Handle, adv_image::Handle)>,
@@ -184,6 +190,7 @@ impl ShadowCache {
             wide_caps: HashMap::new(),
             wide_map: HashMap::new(),
             ring_corners: HashMap::new(),
+            ring_cropped: HashMap::new(),
             h_edges: HashMap::new(),
             v_edges: HashMap::new(),
             transparent_1x1: adv_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
@@ -228,9 +235,24 @@ impl ShadowCache {
             radius_tenths,
             kind,
         };
-        let caps = self.wide_caps.entry(cap_key).or_insert_with(|| {
-            build_wide_caps(h, radius_tenths as f32 / 10.0, params)
+        if !self.wide_caps.contains_key(&cap_key)
+            && self.wide_caps.len() > self.max_wide_entries
+            && let Some(oldest_key) = self
+                .wide_caps
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+        {
+            self.wide_caps.remove(&oldest_key);
+        }
+        let tick = self.tick;
+        let (used, caps) = self.wide_caps.entry(cap_key).or_insert_with(|| {
+            (
+                tick,
+                build_wide_caps(h, radius_tenths as f32 / 10.0, params),
+            )
         });
+        *used = tick;
         let full_w = w + caps.pad * 2;
         let full_h = caps.full_h;
         let cap_w = caps.cap_w;
@@ -247,7 +269,10 @@ impl ShadowCache {
             let px = caps.center_col[y];
             if px[3] != 0 {
                 let mid_start = dst_off + cap_row_bytes;
-                for chunk in rgba[mid_start..mid_start + mid_w * 4].chunks_exact_mut(4) {
+                for chunk in rgba[mid_start..mid_start + mid_w * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
                     chunk.copy_from_slice(&px);
                 }
             }
@@ -294,6 +319,7 @@ impl ShadowCache {
         radius_tenths: u16,
         kind: NeuKind,
         params: ShadowParams,
+        crop_left: u32,
     ) -> RingShadow {
         self.tick = self.tick.wrapping_add(1);
         let ckey = CornerKey {
@@ -307,10 +333,26 @@ impl ShadowCache {
         });
         let corner_inset = corners.corner_inset;
         let pad = corners.pad;
-        let tl = corners.tl.clone();
         let tr = corners.tr.clone();
-        let bl = corners.bl.clone();
         let br = corners.br.clone();
+        let crop_left = crop_left.min(pad + corner_inset - 1);
+        let (tl, bl) = if crop_left == 0 {
+            (corners.tl.clone(), corners.bl.clone())
+        } else {
+            let (tl_src, bl_src) = (corners.tl.clone(), corners.bl.clone());
+            if !self.ring_cropped.contains_key(&(ckey, crop_left)) && self.ring_cropped.len() >= 2 {
+                self.ring_cropped.clear();
+            }
+            self.ring_cropped
+                .entry((ckey, crop_left))
+                .or_insert_with(|| {
+                    (
+                        crop_rgba_left(&tl_src, crop_left),
+                        crop_rgba_left(&bl_src, crop_left),
+                    )
+                })
+                .clone()
+        };
 
         let mid_w = w.saturating_sub(corner_inset * 2).max(1);
         let mid_h = h.saturating_sub(corner_inset * 2).max(1);
@@ -368,6 +410,7 @@ impl ShadowCache {
         RingShadow {
             corner_inset,
             pad,
+            crop_left,
             tl,
             tr,
             bl,
@@ -499,7 +542,14 @@ fn eval_shadow_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams)
 /// border baked into the outer 2px ring (`plate_sd ∈ [-1.5, 0.5]`), leaving the interior
 /// completely transparent so `ThemeTokens::SURFACE` shows through with zero overdraw.
 #[inline]
-fn eval_ring_with_border_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams) -> [u8; 4] {
+fn eval_ring_with_border_rgba(
+    px: f32,
+    py: f32,
+    bx: f32,
+    by: f32,
+    r: f32,
+    p: ShadowParams,
+) -> [u8; 4] {
     let plate_sd = sd_round_rect(px, py, bx, by, r);
     if plate_sd <= -1.5 {
         return [0, 0, 0, 0];
@@ -544,6 +594,7 @@ fn eval_ring_with_border_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: Sha
     [c, c, c, a]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_ring_region(
     ref_w: u32,
     ref_h: u32,
@@ -573,12 +624,34 @@ fn rasterize_ring_region(
     adv_image::Handle::from_rgba(reg_w, reg_h, rgba)
 }
 
+fn rgba_pixels(handle: &adv_image::Handle) -> (u32, u32, &[u8]) {
+    match handle {
+        adv_image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } => (*width, *height, pixels.as_ref()),
+        _ => unreachable!("shadow tiles are always built from RGBA buffers"),
+    }
+}
+
+fn crop_rgba_left(handle: &adv_image::Handle, crop: u32) -> adv_image::Handle {
+    let (w, h, src) = rgba_pixels(handle);
+    let new_w = w - crop;
+    let mut rgba = Vec::with_capacity((new_w * h * 4) as usize);
+    for row in src.chunks_exact((w * 4) as usize) {
+        rgba.extend_from_slice(&row[(crop * 4) as usize..]);
+    }
+    adv_image::Handle::from_rgba(new_w, h, rgba)
+}
+
 fn build_h_strip(col_rgba: &[[u8; 4]], width: u32) -> adv_image::Handle {
     let h = col_rgba.len() as u32;
     let mut rgba = vec![0u8; (width as usize) * (h as usize) * 4];
     for (y, px) in col_rgba.iter().enumerate() {
         let row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
-        for chunk in row.chunks_exact_mut(4) {
+        for chunk in row.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(px);
         }
     }
@@ -1042,14 +1115,23 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 && !self.focused
                 && self.opacity >= 0.999
             {
-                let ring = SHADOW_CACHE.with(|cache| {
-                    cache
-                        .borrow_mut()
-                        .get_or_build_ring(w_px, h_px, radius_tenths, effective_kind, params)
-                });
                 let x0 = bounds.x.round();
                 let y0 = bounds.y.round();
+                // tiny-skia 0.11 draws one extra column when a pixmap starts at a negative x,
+                // which would double-blend the corner's last column over the top/bottom strip.
+                let crop_left = (params.pad as f32 - x0).max(0.0) as u32;
+                let ring = SHADOW_CACHE.with(|cache| {
+                    cache.borrow_mut().get_or_build_ring(
+                        w_px,
+                        h_px,
+                        radius_tenths,
+                        effective_kind,
+                        params,
+                        crop_left,
+                    )
+                });
                 let pad = ring.pad as f32;
+                let crop = ring.crop_left as f32;
                 let cf = ring.corner_inset as f32;
                 let corner_dim = (ring.pad + ring.corner_inset) as f32;
                 let strip_thick = (ring.pad + 2) as f32;
@@ -1085,15 +1167,23 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     width: w_px as f32 + pad * 2.0,
                     height: h_px as f32 + pad * 2.0,
                 };
-                let shadow_layer_bounds = shadow_outer.intersection(viewport).unwrap_or(Rectangle {
-                    x: -10.0,
-                    y: -10.0,
-                    width: 1.0,
-                    height: 1.0,
-                });
+                let shadow_layer_bounds =
+                    shadow_outer.intersection(viewport).unwrap_or(Rectangle {
+                        x: -10.0,
+                        y: -10.0,
+                        width: 1.0,
+                        height: 1.0,
+                    });
 
                 renderer.with_layer(shadow_layer_bounds, |renderer| {
-                    draw_1x(renderer, ring.tl, x0 - pad, y0 - pad, corner_dim, corner_dim);
+                    draw_1x(
+                        renderer,
+                        ring.tl,
+                        x0 - pad + crop,
+                        y0 - pad,
+                        corner_dim - crop,
+                        corner_dim,
+                    );
                     draw_1x(
                         renderer,
                         ring.tr,
@@ -1105,9 +1195,9 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     draw_1x(
                         renderer,
                         ring.bl,
-                        x0 - pad,
+                        x0 - pad + crop,
                         y0 + h_px as f32 - cf,
-                        corner_dim,
+                        corner_dim - crop,
                         corner_dim,
                     );
                     draw_1x(
@@ -1118,7 +1208,14 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         corner_dim,
                         corner_dim,
                     );
-                    draw_1x(renderer, ring.edges.top, x0 + cf, y0 - pad, mid_w, strip_thick);
+                    draw_1x(
+                        renderer,
+                        ring.edges.top,
+                        x0 + cf,
+                        y0 - pad,
+                        mid_w,
+                        strip_thick,
+                    );
                     draw_1x(
                         renderer,
                         ring.edges.bottom,
@@ -1127,7 +1224,14 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         mid_w,
                         strip_thick,
                     );
-                    draw_1x(renderer, ring.edges.left, x0 - pad, y0 + cf, strip_thick, mid_h);
+                    draw_1x(
+                        renderer,
+                        ring.edges.left,
+                        x0 - pad,
+                        y0 + cf,
+                        strip_thick,
+                        mid_h,
+                    );
                     draw_1x(
                         renderer,
                         ring.edges.right,
@@ -1154,9 +1258,13 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 // resize never evicts fixed buttons and cuts SDF rasterization from ~1ms to 0.02ms.
                 let pad = params.pad;
                 let handle = SHADOW_CACHE.with(|cache| {
-                    cache
-                        .borrow_mut()
-                        .get_or_build_wide(w_px, h_px, radius_tenths, effective_kind, params)
+                    cache.borrow_mut().get_or_build_wide(
+                        w_px,
+                        h_px,
+                        radius_tenths,
+                        effective_kind,
+                        params,
+                    )
                 });
                 let shadow_bounds = Rectangle {
                     x: (bounds.x.round() as i32 - pad as i32) as f32,
@@ -1267,7 +1375,6 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     viewport,
                 );
             });
-            return;
         } else {
             let draw_inset = |renderer: &mut iced::Renderer| {
                 // Exact 3-layer inset bevel from InsetSurface.qml
@@ -1417,15 +1524,7 @@ mod tests {
     use super::*;
 
     fn extract_rgba(handle: &adv_image::Handle) -> (u32, u32, &[u8]) {
-        match handle {
-            adv_image::Handle::Rgba {
-                width,
-                height,
-                pixels,
-                ..
-            } => (*width, *height, pixels.as_ref()),
-            _ => panic!("expected Rgba handle"),
-        }
+        rgba_pixels(handle)
     }
 
     fn blit(dst: &mut [u8], dst_w: u32, dst_h: u32, handle: &adv_image::Handle, ox: u32, oy: u32) {
@@ -1436,7 +1535,13 @@ mod tests {
                 assert!(ox + x < dst_w);
                 let si = ((y * sw + x) * 4) as usize;
                 let di = (((oy + y) * dst_w + (ox + x)) * 4) as usize;
-                assert_eq!(&dst[di..di + 4], &[0, 0, 0, 0], "overlap at ({}, {})", ox + x, oy + y);
+                assert_eq!(
+                    &dst[di..di + 4],
+                    &[0, 0, 0, 0],
+                    "overlap at ({}, {})",
+                    ox + x,
+                    oy + y
+                );
                 dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
             }
         }
@@ -1450,7 +1555,7 @@ mod tests {
         let p = NeuKind::RaisedStrong.shadow_params().unwrap();
         let pad = p.pad;
         let mut cache = ShadowCache::new(24, 2);
-        let ring = cache.get_or_build_ring(w, h, (r * 10.0) as u16, NeuKind::RaisedStrong, p);
+        let ring = cache.get_or_build_ring(w, h, (r * 10.0) as u16, NeuKind::RaisedStrong, p, 0);
 
         let full_w = w + pad * 2;
         let full_h = h + pad * 2;
@@ -1458,13 +1563,62 @@ mod tests {
         let corner_dim = pad + ring.corner_inset;
 
         blit(&mut composed, full_w, full_h, &ring.tl, 0, 0);
-        blit(&mut composed, full_w, full_h, &ring.tr, full_w - corner_dim, 0);
-        blit(&mut composed, full_w, full_h, &ring.bl, 0, full_h - corner_dim);
-        blit(&mut composed, full_w, full_h, &ring.br, full_w - corner_dim, full_h - corner_dim);
-        blit(&mut composed, full_w, full_h, &ring.edges.top, corner_dim, 0);
-        blit(&mut composed, full_w, full_h, &ring.edges.bottom, corner_dim, pad + h - 2);
-        blit(&mut composed, full_w, full_h, &ring.edges.left, 0, corner_dim);
-        blit(&mut composed, full_w, full_h, &ring.edges.right, pad + w - 2, corner_dim);
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.tr,
+            full_w - corner_dim,
+            0,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.bl,
+            0,
+            full_h - corner_dim,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.br,
+            full_w - corner_dim,
+            full_h - corner_dim,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.edges.top,
+            corner_dim,
+            0,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.edges.bottom,
+            corner_dim,
+            pad + h - 2,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.edges.left,
+            0,
+            corner_dim,
+        );
+        blit(
+            &mut composed,
+            full_w,
+            full_h,
+            &ring.edges.right,
+            pad + w - 2,
+            corner_dim,
+        );
 
         let reference = rasterize_ring_region(w, h, r, p, 0, 0, full_w, full_h);
         let (_, _, ref_px) = extract_rgba(&reference);
@@ -1474,7 +1628,43 @@ mod tests {
             .map(|(a, b)| a.abs_diff(*b))
             .max()
             .unwrap_or(0);
-        assert!(max_diff <= 1, "8-piece ring shadow differed by {max_diff}/255");
+        assert!(
+            max_diff <= 1,
+            "8-piece ring shadow differed by {max_diff}/255"
+        );
+    }
+
+    #[test]
+    fn left_cropped_ring_corners_keep_remaining_columns() {
+        let r = ThemeTokens::CARD_RADIUS;
+        let p = NeuKind::RaisedStrong.shadow_params().unwrap();
+        let mut cache = ShadowCache::new(24, 2);
+        let rt = (r * 10.0) as u16;
+        let full = cache.get_or_build_ring(300, 200, rt, NeuKind::RaisedStrong, p, 0);
+        let cropped = cache.get_or_build_ring(300, 200, rt, NeuKind::RaisedStrong, p, 4);
+        assert_eq!(cropped.crop_left, 4);
+        for (a, b) in [(&full.tl, &cropped.tl), (&full.bl, &cropped.bl)] {
+            let (fw, fh, fpx) = extract_rgba(a);
+            let (cw, ch, cpx) = extract_rgba(b);
+            assert_eq!((cw, ch), (fw - 4, fh));
+            for y in 0..fh as usize {
+                let frow = &fpx[(y * fw as usize + 4) * 4..(y + 1) * fw as usize * 4];
+                let crow = &cpx[y * cw as usize * 4..(y + 1) * cw as usize * 4];
+                assert_eq!(frow, crow);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_caps_cache_stays_bounded_across_heights() {
+        let r = ThemeTokens::CONTROL_RADIUS;
+        let p = NeuKind::RaisedSoft.shadow_params().unwrap();
+        let mut cache = ShadowCache::new(24, 2);
+        for h in 45..=160u32 {
+            let _ = cache.get_or_build_wide(600, h, (r * 10.0) as u16, NeuKind::RaisedSoft, p);
+        }
+        assert!(cache.wide_caps.len() <= cache.max_wide_entries + 1);
+        assert!(cache.wide_map.len() <= cache.max_wide_entries);
     }
 
     #[test]
@@ -1490,8 +1680,10 @@ mod tests {
         let (rw, rh, r_px) = extract_rgba(&reference);
         assert_eq!((ww, wh), (rw, rh));
         let max_premul_diff = w_px
-            .chunks_exact(4)
-            .zip(r_px.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(r_px.as_chunks::<4>().0.iter())
             .map(|(a, b)| {
                 let da = a[3].abs_diff(b[3]);
                 let pr_a = (u16::from(a[0]) * u16::from(a[3]) + 127) / 255;
