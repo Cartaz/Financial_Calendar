@@ -1,6 +1,6 @@
 # Financial Calendar
 
-Calendari economici **ForexFactory/Faireconomy** e **FXStreet** in un'applicazione desktop **Rust nativa** (`iced` + `tiny-skia`) con design system **Dark Neumorphism**. Versione **2.0.0**.
+Calendari economici **ForexFactory/Faireconomy** e **FXStreet** in un'applicazione desktop **Rust nativa** (`iced` + `tiny-skia`) con design system **Dark Neumorphism**. Versione **2.1.0**.
 
 ## Installazione e avvio
 
@@ -12,7 +12,7 @@ chmod +x install.sh
 ~/.local/bin/financial-calendar
 ```
 
-L'installer compila il binario singolo ottimizzato in `--release` (~17 MiB con font `Noto Sans` e 39 bandiere SVG integrate), lo installa in `~/Programmi/financial_calendar/financial-calendar` e aggiorna `~/.local/bin/financial-calendar`. `--debug` abilita il salvataggio JSON di debug e logging dettagliato.
+L'installer compila il binario singolo ottimizzato in `--release` (~18 MiB con font `Noto Sans` e 38 bandiere pre-rasterizzate in fase di build, a 1× e 2×), lo installa in `~/Programmi/financial_calendar/financial-calendar` e aggiorna `~/.local/bin/financial-calendar`. `--debug` abilita il salvataggio JSON di debug e logging dettagliato.
 
 ## Funzioni
 
