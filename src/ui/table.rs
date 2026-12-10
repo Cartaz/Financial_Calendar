@@ -429,7 +429,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                             renderer.draw_image(
                                 adv_image::Image {
                                     handle: handle.clone(),
-                                    filter_method: adv_image::FilterMethod::Nearest,
+                                    filter_method: adv_image::FilterMethod::Linear,
                                     rotation: iced::Radians(0.0),
                                     opacity: 1.0,
                                     snap: true,
@@ -540,18 +540,24 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                     None
                 };
                 if let Some(color) = sb_color {
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: scroller,
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius: 4.0.into(),
+                    // Own layer: within one layer tiny-skia paints quads before images and
+                    // text, so row glyphs/flags would otherwise cover the thumb. Only pushed
+                    // while the thumb is visible (hover/drag), so steady frames keep the same
+                    // layer count.
+                    renderer.with_layer(scroller, |renderer| {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: scroller,
+                                border: Border {
+                                    color: Color::TRANSPARENT,
+                                    width: 0.0,
+                                    radius: 4.0.into(),
+                                },
+                                shadow: Shadow::default(),
                             },
-                            shadow: Shadow::default(),
-                        },
-                        Background::Color(color),
-                    );
+                            Background::Color(color),
+                        );
+                    });
                 }
             }
         });

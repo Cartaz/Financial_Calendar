@@ -236,7 +236,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
         let sig = (self.columns.len(), viewport.x.to_bits());
         if state.last_sig.get() != sig {
             state.last_sig.set(sig);
-            state.parity.set(state.parity.get().wrapping_add(1));
+            state.parity.set((state.parity.get() + 1) % 3);
         }
         let eps = (state.parity.get() % 3) as f32 * 0.001;
 
@@ -284,7 +284,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                     let (filter_method, snap) = if uses_half_scale {
                         (adv_image::FilterMethod::Linear, false)
                     } else {
-                        (adv_image::FilterMethod::Nearest, true)
+                        (adv_image::FilterMethod::Linear, true)
                     };
                     renderer.draw_image(
                         adv_image::Image {
@@ -300,7 +300,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                     renderer.draw_image(
                         adv_image::Image {
                             handle: placeholder.clone(),
-                            filter_method: adv_image::FilterMethod::Nearest,
+                            filter_method: adv_image::FilterMethod::Linear,
                             rotation: iced::Radians(0.0),
                             opacity: 1.0,
                             snap: true,

@@ -101,7 +101,8 @@ pub fn source_label(key: &str) -> &'static str {
     }
 }
 
-// Pre-rasterized 22x16 country flags and 7x4 dropdown chevron generated at build time
+// Pre-rasterized 22x16 country flags and 7x4 dropdown chevron (plus 2x variants for HiDPI)
+// generated at build time
 // from `assets/flags/*.svg` without runtime `usvg`/`fontdb` system-font scanning.
 include!(concat!(env!("OUT_DIR"), "/prerasterized_assets.rs"));
 

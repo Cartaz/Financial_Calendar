@@ -207,7 +207,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
                     }
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // `cursor` (not the raw event position) honours parent translation and
+                // `Cursor::Unavailable`, like the wheel and press handlers.
+                let Some(position) = cursor.position() else {
+                    state.scrollbar_hovered = false;
+                    return iced::event::Status::Ignored;
+                };
                 if let Some((start_y, start_scroll)) = state.scrollbar_drag_start
                     && let Some((rail, scroller)) = state.scrollbar_rect(bounds)
                 {

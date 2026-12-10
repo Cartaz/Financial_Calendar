@@ -2,6 +2,7 @@
 
 mod header;
 mod log_view;
+mod modal_shield;
 mod neumorphic;
 mod present_epoch;
 mod styles;
@@ -32,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::header::TableHeader;
 use self::log_view::VirtualLogView;
+use self::modal_shield::ModalShield;
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::present_epoch::PresentEpoch;
 use self::table::VirtualTable;
@@ -50,8 +52,9 @@ const MODAL_BACKDROP: Color = Color::from_rgba(40.0 / 255.0, 40.0 / 255.0, 42.0 
 use crate::core::cache::CalendarCache;
 use crate::core::calendar_view::{CalendarView, SourceState, ViewRow, build_calendar_view};
 use crate::core::constants::{
-    AUTO_REFRESH_OPTIONS, AppMeta, CHEVRON_RGBA_7X4, IMPACT_FILTER_OPTIONS,
+    AUTO_REFRESH_OPTIONS, AppMeta, CHEVRON_RGBA_7X4, CHEVRON_RGBA_14X8, IMPACT_FILTER_OPTIONS,
     NOTIFICATION_LEAD_OPTIONS, REGIONS, column_width, columns_for, flag_rgba_22x16,
+    flag_rgba_44x32,
 };
 use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
@@ -130,6 +133,8 @@ pub enum Message {
     ToastExpired(u64),
     WindowEvent(window::Id, window::Event),
     GeometrySettled(u64),
+    /// Output scale factor, queried when the window opens and after it settles (monitor change).
+    ScaleFactorChanged(f32),
     KeyboardShortcut(Key, Modifiers),
     SignalQuit,
     Quit,
@@ -183,6 +188,8 @@ pub struct FinancialCalendarApp {
     // Embedded SVG handles cache (zero per-frame re-parsing)
     flag_handles: HashMap<&'static str, adv_image::Handle>,
     chevron_handle: adv_image::Handle,
+    /// Scale factor > 1: flags/chevron use their 2x rasters so they map ~1:1 onto physical pixels.
+    hidpi: bool,
     #[allow(dead_code)]
     started_at: Instant,
 }
@@ -303,21 +310,9 @@ impl FinancialCalendarApp {
             geom_seq: 0,
             maximized,
             shutting_down: false,
-            flag_handles: {
-                let mut map = HashMap::new();
-                for code in [
-                    "USA", "EUR", "JPN", "GBP", "CHF", "CAD", "AUD", "NZD", "CNY", "KRW", "SGD",
-                    "HKD", "TWD", "MXN", "BRL", "ZAR", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF",
-                    "TRY", "RUB", "THB", "MYR", "IDN", "PHP", "INR", "ILS", "SAR", "AED", "ARS",
-                    "CLP", "COP", "EGP", "QAR", "RON",
-                ] {
-                    if let Some(bytes) = flag_rgba_22x16(code) {
-                        map.insert(code, adv_image::Handle::from_rgba(22, 16, bytes));
-                    }
-                }
-                map
-            },
-            chevron_handle: adv_image::Handle::from_rgba(7, 4, CHEVRON_RGBA_7X4),
+            flag_handles: flag_handles(false),
+            chevron_handle: chevron_handle(false),
+            hidpi: false,
             started_at: Instant::now(),
         };
 
@@ -847,9 +842,11 @@ impl FinancialCalendarApp {
                         if let Some(p) = position {
                             self.window_pos = p;
                         }
+                        let scale = window::get_scale_factor(id).map(Message::ScaleFactorChanged);
                         if self.maximized {
-                            return window::maximize(id, true);
+                            return Task::batch([window::maximize(id, true), scale]);
                         }
+                        return scale;
                     }
                     window::Event::Resized(size) => {
                         self.window_size = size;
@@ -872,6 +869,19 @@ impl FinancialCalendarApp {
                 {
                     self.normal_geom = pending;
                     self.maximized = false;
+                }
+                // A settled move/resize may have landed on a monitor with another scale.
+                match self.window_id {
+                    Some(id) => window::get_scale_factor(id).map(Message::ScaleFactorChanged),
+                    None => Task::none(),
+                }
+            }
+            Message::ScaleFactorChanged(scale) => {
+                let hidpi = scale > 1.01;
+                if hidpi != self.hidpi {
+                    self.hidpi = hidpi;
+                    self.flag_handles = flag_handles(hidpi);
+                    self.chevron_handle = chevron_handle(hidpi);
                 }
                 Task::none()
             }
@@ -1098,7 +1108,7 @@ impl FinancialCalendarApp {
 
         let chevron_overlay = container(
             ui_image(self.chevron_handle.clone())
-                .filter_method(adv_image::FilterMethod::Nearest)
+                .filter_method(adv_image::FilterMethod::Linear)
                 .width(Length::Fixed(7.0))
                 .height(Length::Fixed(4.0)),
         )
@@ -1595,7 +1605,37 @@ impl FinancialCalendarApp {
         )
         .on_press(Message::CloseSettings);
 
-        backdrop.into()
+        // Keep the table/header underneath from scrolling or hovering through the backdrop.
+        ModalShield::new(backdrop).into()
+    }
+}
+
+const FLAG_CODES: [&str; 38] = [
+    "USA", "EUR", "JPN", "GBP", "CHF", "CAD", "AUD", "NZD", "CNY", "KRW", "SGD", "HKD", "TWD",
+    "MXN", "BRL", "ZAR", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "TRY", "RUB", "THB", "MYR",
+    "IDN", "PHP", "INR", "ILS", "SAR", "AED", "ARS", "CLP", "COP", "EGP", "QAR", "RON",
+];
+
+/// 22x16 flag bitmaps, or their 44x32 rasters on HiDPI (drawn into the same 22x16 logical box).
+fn flag_handles(hidpi: bool) -> HashMap<&'static str, adv_image::Handle> {
+    FLAG_CODES
+        .iter()
+        .filter_map(|&code| {
+            let handle = if hidpi {
+                flag_rgba_44x32(code).map(|b| adv_image::Handle::from_rgba(44, 32, b))
+            } else {
+                flag_rgba_22x16(code).map(|b| adv_image::Handle::from_rgba(22, 16, b))
+            };
+            handle.map(|h| (code, h))
+        })
+        .collect()
+}
+
+fn chevron_handle(hidpi: bool) -> adv_image::Handle {
+    if hidpi {
+        adv_image::Handle::from_rgba(14, 8, CHEVRON_RGBA_14X8)
+    } else {
+        adv_image::Handle::from_rgba(7, 4, CHEVRON_RGBA_7X4)
     }
 }
 

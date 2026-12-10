@@ -51,6 +51,18 @@ Legenda: **[V]** = verificato (eseguito, misurato o letto riga per riga), **[S]*
 | R6 | bassa | `src/ui/mod.rs` | L'etichetta "N eventi" a larghezza fissa di 76 px trabocca a sinistra con 10000 o più eventi. | Larghezza fissa più 8 px per ogni cifra oltre la quarta | [V] |
 | R7 | bassa | `src/ui/neumorphic.rs` | La LRU di `wide_caps` teneva 4 voci invece di 3. | `>=` come le altre cache, test più stretto | [V] |
 
+### Seconda code review (livello high)
+
+| # | Gravità | File | Problema | Esito | Stato |
+| --- | --- | --- | --- | --- | --- |
+| S1 | media | `src/ui/table.rs` | Il cursore della scrollbar della tabella stava nello stesso layer di testo e bandiere. tiny-skia disegna quad, poi immagini, poi testo, quindi le righe gli passavano sopra. | Il cursore va in un layer suo, creato solo mentre è visibile (hover o trascinamento): i frame normali non cambiano numero di layer | [V] corretto |
+| S2 | media | `build.rs`, `src/ui/mod.rs`, `table.rs` | Su schermi HiDPI (1,25× o 2×) bandiere e chevron erano bitmap da 1× ingrandite con filtro nearest, cioè a scalini. Su `main` il pipeline svg le rasterizzava alla risoluzione fisica. | Ora ci sono anche versioni 2× (44×32 e 14×8). L'app legge il fattore di scala (`window::get_scale_factor` all'apertura e dopo ogni spostamento o resize completato) e usa le versioni 2× quando è > 1 | [V] corretto: harness a `FC_SCALE=2`, bandiere e chevron nitidi. A 1× l'output è bit-identico al commit precedente su 25 stati |
+| S3 | media | `src/ui/neumorphic.rs`, `header.rs` | Le ombre usavano il filtro nearest anche su HiDPI, quindi sfumature a blocchi. | Tornate a `Linear`. tiny-skia passa da solo a nearest con trasformazioni di sola traslazione (`pattern.rs:112`), quindi a 1× pixel e costo restano identici; su HiDPI l'ingrandimento torna bilineare come su `main` | [V] corretto. Limite residuo: il bordo di 1 px della card, incorporato nell'anello, su HiDPI è ingrandito in bilineare invece di essere vettoriale, quindi leggermente morbido |
+| S4 | media | `src/ui/neumorphic.rs` (anello a 8 pezzi) | Il layer dell'ombra della card sta sopra i widget vicini e la card non ha più la piastra opaca. | Misurato a 1× contro `main` (24 scenari, repaint completo): i widget sopra la card (riga riepilogo, ricerca, CSV/ICS, y<240) sono identici al pixel; lo scarto massimo, 8/255, è sul bordo superiore della card (y≈260–280); sotto la card, con il banner d'errore, 14/255 (P4) | [V] non corretto, differenza cosmetica sotto la soglia percepibile. Riportare la piastra annullerebbe il guadagno di overdraw (commit 2c3b8a3) |
+| S5 | bassa (preesistente) | `src/ui/mod.rs` (backdrop del modale) | Con le impostazioni aperte, la rotella sullo sfondo scorreva la tabella sotto e l'header reagiva all'hover, disegnando persino il tooltip sopra il modale. Lo `Stack` di iced 0.13 passa gli eventi a tutti i layer. | Nuovo wrapper `ModalShield`: cattura gli eventi mouse sopra il backdrop | [V] corretto (lo stesso difetto c'era su `main`) |
+| S6 | bassa | `src/ui/header.rs` | La parità per la coalescenza del damage usava un `u8` con wrapping e `% 3`: ogni 256 cambi un salto andava perso. | `(p + 1) % 3` come in `table.rs` | [V] |
+| S7 | bassa | `src/ui/log_view.rs` | L'hover della scrollbar del log usava la posizione grezza dell'evento invece di `cursor`. | Usa `cursor.position()` | [V] |
+
 ### Non corretti (preesistenti o fuori ambito)
 
 | # | Gravità | Problema | Motivo |

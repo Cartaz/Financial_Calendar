@@ -1,4 +1,5 @@
-//! Pre-rasterizes the 38 22x16 country flags and 7x4 dropdown chevron at build time
+//! Pre-rasterizes the 38 22x16 country flags and 7x4 dropdown chevron at build time, plus 2x
+//! variants (44x32, 14x8) used on HiDPI outputs so they stay as sharp as iced's svg pipeline was
 //! using `resvg` with `default-features = false` (no system font scanning), eliminating
 //! `usvg::fontdb::Database::load_system_fonts()` (~5-10 MB idle RAM and startup scan)
 //! and runtime SVG parsing/eviction from the production binary.
@@ -125,30 +126,43 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let flags_dir = Path::new(&manifest_dir).join("assets/flags");
 
-    let chevron_rgba = rasterize_svg_contain(CHEVRON_SVG, 7, 4);
-    fs::write(out_path.join("chevron_7x4.rgba"), &chevron_rgba).expect("write chevron rgba");
-
     let mut code = String::new();
-    code.push_str(
-        "pub const CHEVRON_RGBA_7X4: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/chevron_7x4.rgba\"));\n\n",
-    );
-    code.push_str("pub fn flag_rgba_22x16(country: &str) -> Option<&'static [u8]> {\n");
-    code.push_str("    match country {\n");
-
-    for &(country, filename) in FLAGS {
-        let svg_path = flags_dir.join(filename);
-        let svg_bytes = fs::read(&svg_path).expect("read flag svg");
-        let rgba = rasterize_svg_contain(&svg_bytes, 22, 16);
-        let bin_name = format!("flag_{}.rgba", country.to_ascii_lowercase());
-        fs::write(out_path.join(&bin_name), &rgba).expect("write flag rgba");
+    for (w, h) in [(7, 4), (14, 8)] {
+        let name = format!("chevron_{w}x{h}.rgba");
+        fs::write(
+            out_path.join(&name),
+            rasterize_svg_contain(CHEVRON_SVG, w, h),
+        )
+        .expect("write chevron rgba");
         code.push_str(&format!(
-            "        \"{country}\" => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{bin_name}\"))),\n"
+            "pub const CHEVRON_RGBA_{w}X{h}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"));\n"
         ));
     }
+    code.push('\n');
 
-    code.push_str("        _ => None,\n");
-    code.push_str("    }\n");
-    code.push_str("}\n");
+    let flag_svgs: Vec<(&str, Vec<u8>)> = FLAGS
+        .iter()
+        .map(|&(country, filename)| {
+            (
+                country,
+                fs::read(flags_dir.join(filename)).expect("read flag svg"),
+            )
+        })
+        .collect();
+    for (w, h) in [(22, 16), (44, 32)] {
+        code.push_str(&format!(
+            "pub fn flag_rgba_{w}x{h}(country: &str) -> Option<&'static [u8]> {{\n    match country {{\n"
+        ));
+        for (country, svg_bytes) in &flag_svgs {
+            let rgba = rasterize_svg_contain(svg_bytes, w, h);
+            let bin_name = format!("flag_{}_{w}x{h}.rgba", country.to_ascii_lowercase());
+            fs::write(out_path.join(&bin_name), &rgba).expect("write flag rgba");
+            code.push_str(&format!(
+                "        \"{country}\" => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{bin_name}\"))),\n"
+            ));
+        }
+        code.push_str("        _ => None,\n    }\n}\n\n");
+    }
 
     fs::write(out_path.join("prerasterized_assets.rs"), code).expect("write generated rust");
 }

@@ -1147,7 +1147,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     renderer.draw_image(
                         adv_image::Image {
                             handle,
-                            filter_method: adv_image::FilterMethod::Nearest,
+                            filter_method: adv_image::FilterMethod::Linear,
                             rotation: iced::Radians(0.0),
                             opacity: self.opacity,
                             snap: true,
@@ -1275,7 +1275,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 renderer.draw_image(
                     adv_image::Image {
                         handle,
-                        filter_method: adv_image::FilterMethod::Nearest,
+                        filter_method: adv_image::FilterMethod::Linear,
                         rotation: iced::Radians(0.0),
                         opacity: self.opacity,
                         snap: true,
@@ -1313,11 +1313,12 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     width: (w_px + pad * 2 + extra_x) as f32,
                     height: (h_px + pad * 2 + extra_y) as f32,
                 };
-                // 1:1 shadows at integer coordinates are bit-exact with Nearest (avoids slow 4-tap Bilinear).
+                // Linear is free for 1:1 shadows at integer coordinates: tiny-skia drops to nearest
+                // sampling on translate-only transforms, and keeps bilinear upscaling on HiDPI.
                 let (filter_method, snap) = if uses_half_scale {
                     (adv_image::FilterMethod::Linear, false)
                 } else {
-                    (adv_image::FilterMethod::Nearest, true)
+                    (adv_image::FilterMethod::Linear, true)
                 };
                 renderer.draw_image(
                     adv_image::Image {
@@ -1466,7 +1467,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 renderer.draw_image(
                     adv_image::Image {
                         handle: placeholder,
-                        filter_method: adv_image::FilterMethod::Nearest,
+                        filter_method: adv_image::FilterMethod::Linear,
                         rotation: iced::Radians(0.0),
                         opacity: 1.0,
                         snap: true,
