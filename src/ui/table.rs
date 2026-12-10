@@ -21,6 +21,7 @@ use suite_ui::theme::ThemeTokens;
 
 use crate::core::calendar_view::ViewRow;
 use crate::core::models::ImpactLevel;
+use crate::ui::text_metrics::elide_right;
 
 pub const ROW_HEIGHT: f32 = 48.0;
 const SCROLLBAR_WIDTH: f32 = 6.0;
@@ -116,22 +117,6 @@ impl<'a, Message> VirtualTable<'a, Message> {
             flag_handles,
             on_select,
         }
-    }
-}
-
-fn elide_right_fast(s: &str, max_width_px: f32, avg_char_px: f32) -> String {
-    let max_chars = (max_width_px / avg_char_px).floor().max(4.0) as usize;
-    // Fast path: UTF-8 byte length is an upper bound on char count.
-    if s.len() <= max_chars {
-        return s.to_string();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
     }
 }
 
@@ -443,9 +428,10 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                             );
                             text_x += 22.0 + 7.0;
                         }
+                        let country_w = (cell_clip.x + cell_clip.width - text_x).max(0.0);
                         renderer.fill_text(
                             adv_text::Text {
-                                content: display.to_string(),
+                                content: elide_right(display, country_w, 12.0),
                                 bounds: Size::new(4096.0, 17.0),
                                 size: Pixels(12.0),
                                 line_height: LH_12,
@@ -472,7 +458,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                                 row_data.countdown, row_data.duplicate_group
                             )
                         };
-                        let name_elided = elide_right_fast(display, (w - 20.0).max(20.0), 6.7);
+                        let name_elided = elide_right(display, cell_clip.width, 12.0);
                         let top_y = content_y + (content_h - (17.0 + 14.0)) * 0.5;
                         renderer.fill_text(
                             adv_text::Text {
@@ -492,7 +478,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                         );
                         renderer.fill_text(
                             adv_text::Text {
-                                content: sub,
+                                content: elide_right(&sub, cell_clip.width, 10.0),
                                 bounds: Size::new(4096.0, 14.0),
                                 size: Pixels(10.0),
                                 line_height: LH_10,
@@ -507,7 +493,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                             cell_clip,
                         );
                     } else {
-                        let text_elided = elide_right_fast(display, (w - 20.0).max(20.0), 6.7);
+                        let text_elided = elide_right(display, cell_clip.width, 12.0);
                         renderer.fill_text(
                             adv_text::Text {
                                 content: text_elided,

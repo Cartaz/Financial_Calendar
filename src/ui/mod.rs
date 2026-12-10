@@ -7,6 +7,7 @@ mod neumorphic;
 mod present_epoch;
 mod styles;
 mod table;
+mod text_metrics;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::header::TableHeader;
 use self::log_view::VirtualLogView;
-use self::modal_shield::ModalShield;
+use self::modal_shield::{ModalBase, ModalShield};
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::present_epoch::PresentEpoch;
 use self::table::VirtualTable;
@@ -1387,6 +1388,7 @@ impl FinancialCalendarApp {
 
         // Always keep `Stack` as root so toggling the settings modal preserves child[0]'s
         // widget Tree instead of destroying/re-shaping all base text layers (6 -> 1 damage rect).
+        let base = ModalBase::new(base, self.show_settings);
         let root: Element<'_, Message> = if self.show_settings {
             stack![base, self.view_settings_modal()].into()
         } else {

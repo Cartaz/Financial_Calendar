@@ -7,7 +7,7 @@ pub struct AppMeta;
 impl AppMeta {
     pub const NAME: &'static str = "financial_calendar";
     pub const DISPLAY_NAME: &'static str = "Calendario Finanziario";
-    pub const VERSION: &'static str = "2.0.0";
+    pub const VERSION: &'static str = "2.1.0";
     pub const ICON_NAME: &'static str = "financial-calendar";
 }
 

@@ -22,6 +22,7 @@ use suite_ui::theme::ThemeTokens;
 
 use crate::core::constants::column_label;
 use crate::ui::neumorphic::{NeuKind, small_shadow_for, transparent_placeholder};
+use crate::ui::text_metrics::elide_right;
 
 pub const HEADER_HEIGHT: f32 = 42.0;
 const CELL_PAD: f32 = 3.0;
@@ -163,7 +164,10 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                     }
                 }
             }
-            Event::Mouse(mouse::Event::CursorLeft) => {
+            // A wheel over the header scrolls the columns under a still cursor, and the new
+            // offset is only applied after this event; drop the hover (shadow and tooltip)
+            // until the next CursorMoved re-hits instead of leaving it on a moved column.
+            Event::Mouse(mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. }) => {
                 state.hovered_col = None;
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -446,7 +450,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                 };
                 renderer.fill_text(
                     adv_text::Text {
-                        content: label,
+                        content: elide_right(&label, text_clip.width, 13.0),
                         bounds: Size::new(text_clip.width.max(1.0), 18.0),
                         size: Pixels(13.0),
                         line_height: LH_13,

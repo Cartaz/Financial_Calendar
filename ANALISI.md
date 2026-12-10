@@ -63,6 +63,17 @@ Legenda: **[V]** = verificato (eseguito, misurato o letto riga per riga), **[S]*
 | S6 | bassa | `src/ui/header.rs` | La parità per la coalescenza del damage usava un `u8` con wrapping e `% 3`: ogni 256 cambi un salto andava perso. | `(p + 1) % 3` come in `table.rs` | [V] |
 | S7 | bassa | `src/ui/log_view.rs` | L'hover della scrollbar del log usava la posizione grezza dell'evento invece di `cursor`. | Usa `cursor.position()` | [V] |
 
+### Terza code review (livello high, ultima)
+
+| # | Gravità | File | Problema | Esito | Stato |
+| --- | --- | --- | --- | --- | --- |
+| T1 | media | `src/ui/table.rs`, `header.rs`, nuovo `text_metrics.rs` | iced_tiny_skia 0.13 ignora il clip passato a `fill_text` (`clip_bounds: _, // TODO`), e l'elisione stimava 6,7 px per carattere: un testo largo (es. maiuscole) poteva uscire dalla colonna e, fuori dal damage della cella, lasciare frammenti vecchi. | Elisione sulla larghezza vera: somma degli advance `hmtx` di Noto Sans (via il `ttf_parser` già riesportato da cosmic-text, nessuna dipendenza nuova), che è esattamente ciò che fa `Shaping::Basic`. Applicata a tutte le celle, alla riga secondaria dell'evento e alle etichette dell'header | [V] corretto. Test: larghezze uguali a cosmic-text entro 0,01 px (maiuscole, accenti, —, €, frecce); il testo eliso sta sempre nella colonna. Sui dati reali in cache 0/2954 celle sbordavano già prima (difetto latente); la stima vecchia però troncava testi che ci stavano ("…Q2 Report 149" ora intero) |
+| T2 | media | `src/ui/header.rs` | Premere un'intestazione e rilasciare altrove esegue comunque ordinamento o spostamento. | Falso positivo: su `main` la subscription globale `event::listen_with` (`mod.rs:974`) emette `HeaderDragEnd` a ogni rilascio del tasto sinistro ovunque, quindi il comportamento è identico | [V] non corretto |
+| T3 | bassa | `src/ui/neumorphic.rs` | Senza piastra opaca, le ombre dei bottoni CSV/ICS possono sfiorare il bordo della card. | È il caso S4, misurato: al massimo 8/255 sul bordo superiore della card | [V] non corretto, cosmetico |
+| T4 | bassa | `src/ui/header.rs` | Con la rotella sopra l'header le colonne scorrono sotto il cursore fermo, ma ombra di hover e tooltip restavano sulla colonna vecchia. | La rotella azzera l'hover fino al prossimo movimento | [V] corretto: scenario harness 27/28, prima 6647 px diversi (tooltip e ombra spostati), ora 0 |
+| T5 | bassa | `src/ui/modal_shield.rs`, `mod.rs` | `ModalShield` catturava anche i movimenti del cursore, quindi l'hover sotto il modale restava congelato (es. il bottone Impostazioni restava evidenziato). | Lo shield lascia passare `CursorMoved`/`CursorLeft`; la base è avvolta sempre in `ModalBase`, che a modale aperto le passa il cursore come non disponibile. L'albero dei widget resta stabile | [V] corretto: scenario 25/26, prima 1675 px diversi attorno al bottone, ora 0; nessun hover trapela sotto il backdrop |
+| T6 | bassa | `src/ui/log_view.rs` | La rotella nel log scorreva 45 px per riga invece dei 60 dello `Scrollable` di iced usato su `main` (e della tabella). | 60 px | [V] |
+
 ### Non corretti (preesistenti o fuori ambito)
 
 | # | Gravità | Problema | Motivo |

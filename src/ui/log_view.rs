@@ -194,7 +194,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for VirtualLogView {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if cursor.is_over(visible) {
                     let dy = match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => y * 45.0,
+                        mouse::ScrollDelta::Lines { y, .. } => y * 60.0,
                         mouse::ScrollDelta::Pixels { y, .. } => y,
                     };
                     if dy.abs() > 0.001 {
