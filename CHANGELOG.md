@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.1.0] - 2026-12-10
+
+### Prestazioni 60 Hz e RAM
+- Tutte le 25 interazioni rapide restano sotto il frame da 60 Hz (p95 peggiore: **812,8 → ~10 ms**). Ordinamento, filtri, scroll e ricerca passano da 600–800 ms a 2–7 ms.
+- RAM misurata con l'harness headless: RSS a riposo **59,7 → 33,7 MB**, picco **101,5 → 50,8 MB**, finale **101,2 → 40–41 MB**. Confronti finali ripetuti su **N = 1000 campioni** per interazione.
+- Tabella e pannello log virtualizzati: si disegnano solo righe e colonne visibili, invece di un albero di circa 10.000 widget.
+- Header della tabella in un solo widget a 2 layer, con tooltip e trascinamento delle colonne.
+- Ombre neumorfiche a 8 pezzi con interno vuoto e cache LRU limitate; la card della tabella non ridisegna più 706k pixel di piastra.
+- Coalescenza del damage per scroll, ordinamento e cambio sorgente.
+- Albero dei widget conservato all'apertura delle impostazioni.
+- Pipeline core più veloce: niente chiavi di ordinamento naturale per riga, fast path numerico senza regex, fuso locale in cache.
+- 38 bandiere e chevron pre-rasterizzati in fase di build a 1× e 2× (scelti in base al fattore di scala dello schermo). Rimossa la feature `svg` di iced, insieme alla scansione dei font di sistema all'avvio.
+
+### Correzioni
+- Niente più frame vecchi a schermo dopo aver aperto o chiuso impostazioni e log, con buffer age 1, 2 e 3.
+- Il modale delle impostazioni blocca clic, rotella e hover verso la tabella sottostante.
+- Testo delle celle eliso sulla larghezza reale dei glifi.
+- Velocità della rotella nel log allineata alla tabella.
+- Limite dell'anno 1 nei fusi orari, fast path numerico con €/£/¥, cache delle ombre limitata.
+- Audit completo e tre cicli di code review documentati in `ANALISI.md`.
+
 ## [2.0.0] - 2026-11-28
 
 ### Riscrittura completa in Rust nativo

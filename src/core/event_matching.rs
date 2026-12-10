@@ -30,45 +30,85 @@ pub fn event_identity(event: &CalendarEvent) -> EventIdentity {
     }
 }
 
-/// Unicode casefolding helper matching Python's `str.casefold()` for Latin/Greek/German/Turkish edge cases.
-pub fn casefold_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ
-            '\u{03C2}' => out.push('\u{03C3}'),            // final sigma ς -> σ
-            '\u{0130}' => out.push_str("i\u{0307}"),       // İ
-            '\u{FB00}' => out.push_str("ff"),
-            '\u{FB01}' => out.push_str("fi"),
-            '\u{FB02}' => out.push_str("fl"),
-            '\u{FB03}' => out.push_str("ffi"),
-            '\u{FB04}' => out.push_str("ffl"),
-            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
-            other => {
-                for lc in other.to_lowercase() {
-                    out.push(lc);
-                }
+#[inline]
+fn push_casefolded_char(out: &mut String, ch: char) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    match ch {
+        '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ
+        '\u{03C2}' => out.push('\u{03C3}'),            // final sigma ς -> σ
+        '\u{0130}' => out.push_str("i\u{0307}"),       // İ
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+        other => {
+            for lc in other.to_lowercase() {
+                out.push(lc);
             }
         }
     }
+}
+
+/// Unicode casefolding helper matching Python's `str.casefold()` for Latin/Greek/German/Turkish edge cases.
+pub fn casefold_str(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        push_casefolded_char(&mut out, ch);
+    }
     out
+}
+
+pub(crate) fn casefold_into(input: &str, out: &mut String) {
+    if input.is_ascii() {
+        out.reserve(input.len());
+        for b in input.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    out.reserve(input.len());
+    for ch in input.chars() {
+        push_casefolded_char(out, ch);
+    }
 }
 
 pub fn normalized_name(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut last_was_space = true;
-    for ch in value.nfkd() {
-        if canonical_combining_class(ch) != 0 {
-            continue;
-        }
-        let folded = casefold_str(&ch.to_string());
-        for fc in folded.chars() {
-            if fc.is_ascii_alphanumeric() {
-                out.push(fc);
+    if value.is_ascii() {
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
                 last_was_space = false;
             } else if !last_was_space {
                 out.push(' ');
                 last_was_space = true;
+            }
+        }
+    } else {
+        let mut scratch = String::with_capacity(8);
+        for ch in value.nfkd() {
+            if canonical_combining_class(ch) != 0 {
+                continue;
+            }
+            scratch.clear();
+            push_casefolded_char(&mut scratch, ch);
+            for fc in scratch.chars() {
+                if fc.is_ascii_alphanumeric() {
+                    out.push(fc);
+                    last_was_space = false;
+                } else if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
             }
         }
     }
@@ -91,20 +131,48 @@ fn bigram_dice(left: &str, right: &str) -> f64 {
         return 0.0;
     }
 
-    let mut counts: HashMap<[u8; 2], usize> = HashMap::with_capacity(lb.len());
-    for win in lb.windows(2) {
-        *counts.entry([win[0], win[1]]).or_insert(0) += 1;
-    }
-    let mut matches = 0usize;
-    for win in rb.windows(2) {
-        if let Some(avail) = counts.get_mut(&[win[0], win[1]])
-            && *avail > 0
-        {
-            matches += 1;
-            *avail -= 1;
+    let mut l_bg: Vec<u16> = lb
+        .windows(2)
+        .map(|w| u16::from_be_bytes([w[0], w[1]]))
+        .collect();
+    let mut r_bg: Vec<u16> = rb
+        .windows(2)
+        .map(|w| u16::from_be_bytes([w[0], w[1]]))
+        .collect();
+    l_bg.sort_unstable();
+    r_bg.sort_unstable();
+
+    let (mut i, mut j, mut matches) = (0usize, 0usize, 0usize);
+    while i < l_bg.len() && j < r_bg.len() {
+        match l_bg[i].cmp(&r_bg[j]) {
+            std::cmp::Ordering::Equal => {
+                matches += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
         }
     }
     (2 * matches) as f64 / (lb.len() + rb.len() - 2) as f64
+}
+
+fn names_probably_duplicate(ln: &str, rn: &str) -> bool {
+    if ln.is_empty() || rn.is_empty() {
+        return false;
+    }
+    if ln == rn {
+        return true;
+    }
+    let (shorter, longer) = if ln.len() <= rn.len() {
+        (ln, rn)
+    } else {
+        (rn, ln)
+    };
+    if shorter.len() >= 8 && longer.contains(shorter) {
+        return true;
+    }
+    bigram_dice(ln, rn) >= DUPLICATE_DICE_THRESHOLD
 }
 
 pub fn events_probably_duplicate(left: &CalendarEvent, right: &CalendarEvent) -> bool {
@@ -120,24 +188,22 @@ pub fn events_probably_duplicate(left: &CalendarEvent, right: &CalendarEvent) ->
 
     let ln = normalized_name(&left.event_name);
     let rn = normalized_name(&right.event_name);
-    if ln.is_empty() || rn.is_empty() {
-        return false;
-    }
-    if ln == rn {
-        return true;
-    }
-    let (shorter, longer) = if ln.len() <= rn.len() {
-        (&ln, &rn)
-    } else {
-        (&rn, &ln)
-    };
-    if shorter.len() >= 8 && longer.contains(shorter.as_str()) {
-        return true;
-    }
-    bigram_dice(&ln, &rn) >= DUPLICATE_DICE_THRESHOLD
+    names_probably_duplicate(&ln, &rn)
 }
 
 pub fn build_duplicate_groups(events: &[CalendarEvent]) -> HashMap<EventIdentity, String> {
+    if events.len() < 2 {
+        return HashMap::new();
+    }
+    let timestamps: Vec<Option<Timestamp>> =
+        events.iter().map(|ev| try_parse_utc(&ev.utc_dt)).collect();
+    build_duplicate_groups_with_ts(events, &timestamps)
+}
+
+pub(crate) fn build_duplicate_groups_with_ts(
+    events: &[CalendarEvent],
+    timestamps: &[Option<Timestamp>],
+) -> HashMap<EventIdentity, String> {
     if events.len() < 2 {
         return HashMap::new();
     }
@@ -161,8 +227,8 @@ pub fn build_duplicate_groups(events: &[CalendarEvent]) -> HashMap<EventIdentity
     }
 
     let mut buckets: HashMap<&str, Vec<(Timestamp, usize)>> = HashMap::new();
-    for (idx, ev) in events.iter().enumerate() {
-        if let Some(ts) = try_parse_utc(&ev.utc_dt) {
+    for (idx, (ev, &ts)) in events.iter().zip(timestamps.iter()).enumerate() {
+        if let Some(ts) = ts {
             buckets
                 .entry(ev.country.as_str())
                 .or_default()
@@ -170,15 +236,30 @@ pub fn build_duplicate_groups(events: &[CalendarEvent]) -> HashMap<EventIdentity
         }
     }
 
+    // Lazily compute normalized_name at most once per event that actually has a cross-source neighbor.
+    let mut norm_cache: Vec<Option<String>> = vec![None; events.len()];
+
     for bucket in buckets.values_mut() {
         bucket.sort_unstable();
         for pos in 0..bucket.len() {
             let (stamp, left_idx) = bucket[pos];
+            let left_src = events[left_idx].source;
             for &(other_stamp, right_idx) in &bucket[(pos + 1)..] {
                 if other_stamp.duration_since(stamp) > DUPLICATE_WINDOW {
                     break;
                 }
-                if events_probably_duplicate(&events[left_idx], &events[right_idx]) {
+                if left_src == events[right_idx].source {
+                    continue;
+                }
+                if norm_cache[left_idx].is_none() {
+                    norm_cache[left_idx] = Some(normalized_name(&events[left_idx].event_name));
+                }
+                if norm_cache[right_idx].is_none() {
+                    norm_cache[right_idx] = Some(normalized_name(&events[right_idx].event_name));
+                }
+                let ln = norm_cache[left_idx].as_deref().unwrap();
+                let rn = norm_cache[right_idx].as_deref().unwrap();
+                if names_probably_duplicate(ln, rn) {
                     unite(&mut parents, left_idx, right_idx);
                 }
             }

@@ -7,7 +7,7 @@ pub struct AppMeta;
 impl AppMeta {
     pub const NAME: &'static str = "financial_calendar";
     pub const DISPLAY_NAME: &'static str = "Calendario Finanziario";
-    pub const VERSION: &'static str = "2.0.0";
+    pub const VERSION: &'static str = "2.1.0";
     pub const ICON_NAME: &'static str = "financial-calendar";
 }
 
@@ -101,50 +101,10 @@ pub fn source_label(key: &str) -> &'static str {
     }
 }
 
-/// Embedded SVG bytes for all 39 country flags (zero runtime filesystem I/O).
-pub fn flag_svg_bytes(country: &str) -> Option<&'static [u8]> {
-    match country {
-        "USA" => Some(include_bytes!("../../assets/flags/us.svg")),
-        "EUR" => Some(include_bytes!("../../assets/flags/eu.svg")),
-        "JPN" => Some(include_bytes!("../../assets/flags/jp.svg")),
-        "GBP" => Some(include_bytes!("../../assets/flags/gb.svg")),
-        "CHF" => Some(include_bytes!("../../assets/flags/ch.svg")),
-        "CAD" => Some(include_bytes!("../../assets/flags/ca.svg")),
-        "AUD" => Some(include_bytes!("../../assets/flags/au.svg")),
-        "NZD" => Some(include_bytes!("../../assets/flags/nz.svg")),
-        "CNY" => Some(include_bytes!("../../assets/flags/cn.svg")),
-        "KRW" => Some(include_bytes!("../../assets/flags/kr.svg")),
-        "SGD" => Some(include_bytes!("../../assets/flags/sg.svg")),
-        "HKD" => Some(include_bytes!("../../assets/flags/hk.svg")),
-        "TWD" => Some(include_bytes!("../../assets/flags/tw.svg")),
-        "MXN" => Some(include_bytes!("../../assets/flags/mx.svg")),
-        "BRL" => Some(include_bytes!("../../assets/flags/br.svg")),
-        "ZAR" => Some(include_bytes!("../../assets/flags/za.svg")),
-        "SEK" => Some(include_bytes!("../../assets/flags/se.svg")),
-        "NOK" => Some(include_bytes!("../../assets/flags/no.svg")),
-        "DKK" => Some(include_bytes!("../../assets/flags/dk.svg")),
-        "PLN" => Some(include_bytes!("../../assets/flags/pl.svg")),
-        "CZK" => Some(include_bytes!("../../assets/flags/cz.svg")),
-        "HUF" => Some(include_bytes!("../../assets/flags/hu.svg")),
-        "TRY" => Some(include_bytes!("../../assets/flags/tr.svg")),
-        "RUB" => Some(include_bytes!("../../assets/flags/ru.svg")),
-        "THB" => Some(include_bytes!("../../assets/flags/th.svg")),
-        "MYR" => Some(include_bytes!("../../assets/flags/my.svg")),
-        "IDN" => Some(include_bytes!("../../assets/flags/id.svg")),
-        "PHP" => Some(include_bytes!("../../assets/flags/ph.svg")),
-        "INR" => Some(include_bytes!("../../assets/flags/in.svg")),
-        "ILS" => Some(include_bytes!("../../assets/flags/il.svg")),
-        "SAR" => Some(include_bytes!("../../assets/flags/sa.svg")),
-        "AED" => Some(include_bytes!("../../assets/flags/ae.svg")),
-        "ARS" => Some(include_bytes!("../../assets/flags/ar.svg")),
-        "CLP" => Some(include_bytes!("../../assets/flags/cl.svg")),
-        "COP" => Some(include_bytes!("../../assets/flags/co.svg")),
-        "EGP" => Some(include_bytes!("../../assets/flags/eg.svg")),
-        "QAR" => Some(include_bytes!("../../assets/flags/qa.svg")),
-        "RON" => Some(include_bytes!("../../assets/flags/ro.svg")),
-        _ => None,
-    }
-}
+// Pre-rasterized 22x16 country flags and 7x4 dropdown chevron (plus 2x variants for HiDPI)
+// generated at build time
+// from `assets/flags/*.svg` without runtime `usvg`/`fontdb` system-font scanning.
+include!(concat!(env!("OUT_DIR"), "/prerasterized_assets.rs"));
 
 pub const NOTO_SANS_TTF: &[u8] = include_bytes!("../../assets/fonts/NotoSans.ttf");
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/financial-calendar.png");

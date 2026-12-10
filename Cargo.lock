@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "financial-calendar"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "csv",
@@ -1025,6 +1025,7 @@ dependencies = [
  "jiff",
  "regex",
  "reqwest",
+ "resvg",
  "serde",
  "serde_json",
  "sha2",

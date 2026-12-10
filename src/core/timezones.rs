@@ -2,7 +2,9 @@
 //! Matches `config/timezones.py` and `core/time_utils.py`.
 
 use std::fs;
-use std::sync::LazyLock;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -10,6 +12,44 @@ use regex::Regex;
 
 static UTC_OFFSET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^UTC([+-])(\d{2}):(\d{2})$").unwrap());
+
+/// `/etc/localtime` identity: symlink target plus size/mtime of the zone file it resolves to.
+type LocaltimeFingerprint = (Option<PathBuf>, Option<(u64, Option<SystemTime>)>);
+
+/// Parsed `/etc/localtime`, re-read only when the system zone changes (e.g. `timedatectl
+/// set-timezone` while the app keeps running) instead of on every view rebuild.
+static LOCALTIME_TZ: Mutex<Option<(LocaltimeFingerprint, Option<TimeZone>)>> = Mutex::new(None);
+
+fn localtime_zone() -> Option<TimeZone> {
+    cached_tzif_zone(std::path::Path::new("/etc/localtime"), &LOCALTIME_TZ)
+}
+
+fn cached_tzif_zone(
+    path: &std::path::Path,
+    cache: &Mutex<Option<(LocaltimeFingerprint, Option<TimeZone>)>>,
+) -> Option<TimeZone> {
+    let fingerprint: LocaltimeFingerprint = (
+        fs::read_link(path).ok(),
+        fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok())),
+    );
+    let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((known, tz)) = cached.as_ref()
+        && *known == fingerprint
+    {
+        return tz.clone();
+    }
+    let tz = fs::read(path)
+        .ok()
+        .and_then(|bytes| TimeZone::tzif("local", &bytes).ok());
+    *cached = Some((fingerprint, tz.clone()));
+    tz
+}
+
+// Exact UTC seconds bounds for years 0001..=9999 (`0001-01-01T00:00:00Z` .. `9999-12-31T23:59:59Z`).
+const MIN_UTC_YEAR_1_SECS: i64 = -62_135_596_800;
+const MAX_UTC_YEAR_9999_SECS: i64 = 253_402_300_799;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TimeError {
@@ -29,9 +69,7 @@ pub fn resolve_timezone(value: &str) -> Result<TimeZone, TimeError> {
                 });
             }
         }
-        if let Ok(bytes) = fs::read("/etc/localtime")
-            && let Ok(tz) = TimeZone::tzif("local", &bytes)
-        {
+        if let Some(tz) = localtime_zone() {
             return Ok(tz);
         }
         return Err(TimeError::Invalid(
@@ -81,8 +119,15 @@ pub fn try_parse_utc(value: &str) -> Option<Timestamp> {
         return None;
     }
     let ts = text.parse::<Timestamp>().ok()?;
-    let year = ts.to_zoned(TimeZone::UTC).year();
-    (1..=9999).contains(&year).then_some(ts)
+    in_utc_year_range(ts).then_some(ts)
+}
+
+/// UTC year in `1..=9999`. `as_second` truncates toward zero, so a fractional instant just
+/// before year 1 (negative nanoseconds at the lower bound) must be rejected explicitly.
+fn in_utc_year_range(ts: Timestamp) -> bool {
+    let sec = ts.as_second();
+    (MIN_UTC_YEAR_1_SECS..=MAX_UTC_YEAR_9999_SECS).contains(&sec)
+        && !(sec == MIN_UTC_YEAR_1_SECS && ts.subsec_nanosecond() < 0)
 }
 
 pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, TimeError> {
@@ -95,8 +140,7 @@ pub fn normalize_iso_to_utc(value: &str, field_name: &str) -> Result<Timestamp, 
             "{field_name} non valido o privo di timezone esplicita: {text}"
         ))
     })?;
-    let year = ts.to_zoned(TimeZone::UTC).year();
-    if !(1..=9999).contains(&year) {
+    if !in_utc_year_range(ts) {
         return Err(TimeError::Invalid(format!(
             "{field_name} fuori intervallo UTC (1..=9999): {text}"
         )));
@@ -140,4 +184,35 @@ pub fn format_local_hhmm_and_dmy(ts: Timestamp, tz: &TimeZone) -> (String, Strin
         format!("{:02}:{:02}", z.hour(), z.minute()),
         format!("{:02}/{:02}/{:04}", z.day(), z.month(), z.year()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_local_zone_follows_symlink_changes() {
+        let rome = std::path::Path::new("/usr/share/zoneinfo/Europe/Rome");
+        let tokyo = std::path::Path::new("/usr/share/zoneinfo/Asia/Tokyo");
+        if !rome.exists() || !tokyo.exists() {
+            return; // no system tzdata available
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("localtime");
+        let cache = Mutex::new(None);
+        let probe: Timestamp = "2026-07-01T12:00:00Z".parse().unwrap();
+
+        std::os::unix::fs::symlink(rome, &link).unwrap();
+        let tz = cached_tzif_zone(&link, &cache).unwrap();
+        assert_eq!(tz.to_offset(probe).seconds(), 2 * 3600);
+        // Second lookup is served from the cache with the same fingerprint.
+        let again = cached_tzif_zone(&link, &cache).unwrap();
+        assert_eq!(again.to_offset(probe).seconds(), 2 * 3600);
+
+        // `timedatectl set-timezone` swaps the symlink while the app keeps running.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(tokyo, &link).unwrap();
+        let tz = cached_tzif_zone(&link, &cache).unwrap();
+        assert_eq!(tz.to_offset(probe).seconds(), 9 * 3600);
+    }
 }
