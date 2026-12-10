@@ -7,8 +7,10 @@
 //! The same happens when an iced overlay (pick_list menu, tooltip) is dismissed without any
 //! application message.
 //!
-//! `PresentEpoch` wraps the root and emits an empty 1x1 layer at the window origin whose width
-//! encodes an epoch. The epoch lives in the widget's own tree state and advances whenever the
+//! `PresentEpoch` wraps the root and appends a fully transparent 1px quad at the window origin
+//! whose width encodes an epoch. It lives in the root layer rather than in a layer of its own:
+//! an extra layer would add per-frame layer bookkeeping and one more full clip-mask pass
+//! whenever a damage region touches the origin. The epoch lives in the widget's own tree state and advances whenever the
 //! caller's overlay `signature` changes or a child overlay opens, so no toggle path can forget
 //! it. The tiny bounds change guarantees non-empty damage, so the frame is presented; the rest
 //! of the reused buffer already matches the current frame because damage is always computed
@@ -21,10 +23,11 @@ use iced::advanced::overlay;
 use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
+use iced::{Background, Border, Color, Shadow};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, event, mouse};
 
 /// Transparent wrapper: lays out, routes events to and draws `content` unchanged, then emits
-/// the epoch layer.
+/// the epoch quad.
 pub struct PresentEpoch<'a, Message> {
     content: Element<'a, Message>,
     signature: u64,
@@ -168,14 +171,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for PresentEpoch<'_, 
             state.bump();
         }
         let width = 1.0 + (state.epoch.get() % 4096) as f32 / 4096.0;
-        renderer.with_layer(
-            Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height: 1.0,
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height: 1.0,
+                },
+                border: Border::default(),
+                shadow: Shadow::default(),
             },
-            |_| {},
+            Background::Color(Color::TRANSPARENT),
         );
     }
 
