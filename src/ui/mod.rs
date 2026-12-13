@@ -160,6 +160,7 @@ pub struct FinancialCalendarApp {
     settings: SettingsStore,
     settings_save_in_flight: Arc<AtomicBool>,
     settings_dirty: bool,
+    settings_save_seq: u64,
     cache: CalendarCache,
     cache_save_seq: u64,
     pending_cache_saves: HashMap<CalendarSource, u64>,
@@ -296,6 +297,7 @@ impl FinancialCalendarApp {
             settings,
             settings_save_in_flight: Arc::new(AtomicBool::new(false)),
             settings_dirty: false,
+            settings_save_seq: 0,
             cache,
             cache_save_seq: 0,
             pending_cache_saves: HashMap::new(),
@@ -496,14 +498,16 @@ impl FinancialCalendarApp {
 
         self.settings_save_in_flight.store(true, Ordering::Release);
         self.settings_dirty = false;
+        self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
+        let seq = self.settings_save_seq;
         let in_flight = Arc::clone(&self.settings_save_in_flight);
         let path = self.settings.path().to_path_buf();
-        let lock = self.settings.save_lock();
+        let save_state = self.settings.save_state();
         Task::perform(
             async move {
                 let _reset = InFlightReset(in_flight);
                 tokio::task::spawn_blocking(move || {
-                    SettingsStore::write_serialized_locked(&path, &lock, &json)
+                    SettingsStore::write_serialized_locked(&path, &save_state, &json, Some(seq))
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("Impossibile salvare la modifica: {e}")))
@@ -556,7 +560,8 @@ impl FinancialCalendarApp {
             || self.settings_dirty
             || self.settings_save_in_flight.load(Ordering::Acquire)
         {
-            let _ = self.settings.save();
+            self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
+            let _ = self.settings.save_sequenced(self.settings_save_seq);
             self.settings_dirty = false;
         }
     }

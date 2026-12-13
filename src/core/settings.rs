@@ -333,7 +333,7 @@ fn migrate_legacy_keys(raw: &Map<String, Value>) -> Map<String, Value> {
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
-    save_lock: Arc<Mutex<()>>,
+    save_state: Arc<Mutex<u64>>,
     pub data: UserSettings,
 }
 
@@ -341,7 +341,7 @@ impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            save_lock: Arc::new(Mutex::new(())),
+            save_state: Arc::new(Mutex::new(0)),
             data: UserSettings::default(),
         }
     }
@@ -350,8 +350,8 @@ impl SettingsStore {
         &self.path
     }
 
-    pub fn save_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.save_lock)
+    pub fn save_state(&self) -> Arc<Mutex<u64>> {
+        Arc::clone(&self.save_state)
     }
 
     pub fn load(&mut self) {
@@ -489,16 +489,28 @@ impl SettingsStore {
 
     pub fn write_serialized_locked(
         path: &Path,
-        lock: &Mutex<()>,
+        state: &Mutex<u64>,
         json: &str,
+        seq: Option<u64>,
     ) -> Result<(), String> {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = seq {
+            if s < *latest {
+                return Ok(());
+            }
+            *latest = s;
+        }
         atomic_write_text(path, json).map_err(|e| format!("Impossibile salvare la modifica: {e}"))
     }
 
     pub fn save(&self) -> Result<(), String> {
         let json = self.serialize()?;
-        Self::write_serialized_locked(&self.path, &self.save_lock, &json)
+        Self::write_serialized_locked(&self.path, &self.save_state, &json, None)
+    }
+
+    pub fn save_sequenced(&self, seq: u64) -> Result<(), String> {
+        let json = self.serialize()?;
+        Self::write_serialized_locked(&self.path, &self.save_state, &json, Some(seq))
     }
 
     /// Validate and apply a mutation in memory atomically; rolls back on error.
@@ -537,7 +549,7 @@ impl SettingsStore {
         let Some(json) = self.update_in_memory(f)? else {
             return Ok(());
         };
-        if let Err(err) = Self::write_serialized_locked(&self.path, &self.save_lock, &json) {
+        if let Err(err) = Self::write_serialized_locked(&self.path, &self.save_state, &json, None) {
             self.data = previous;
             return Err(err);
         }
@@ -577,8 +589,18 @@ mod tests {
             })
             .unwrap()
             .expect("changed settings produce json");
-        SettingsStore::write_serialized_locked(store.path(), &store.save_lock(), &json)
+        SettingsStore::write_serialized_locked(store.path(), &store.save_state(), &json, Some(2))
             .expect("locked write");
+
+        // Stale sequenced write must not overwrite newer persisted snapshot.
+        let stale_json = serde_json::to_string_pretty(&UserSettings::default()).unwrap();
+        SettingsStore::write_serialized_locked(
+            store.path(),
+            &store.save_state(),
+            &stale_json,
+            Some(1),
+        )
+        .expect("stale write skipped");
 
         let mut reloaded = SettingsStore::new(path);
         reloaded.load();

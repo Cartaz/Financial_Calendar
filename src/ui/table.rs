@@ -346,15 +346,16 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 let line_w = (line_x1 - line_x0).max(0.0);
 
                 // 1px top border (selected only)
-                let top_h = (visible.y + visible.height - row_y - 1e-3).min(1.0);
-                if is_selected && line_w > 0.0 && row_y >= visible.y && top_h > 0.0 {
+                let top_y0 = row_y.max(visible.y);
+                let top_y1 = (row_y + 1.0).min(visible.y + visible.height - 1e-3);
+                if is_selected && line_w > 0.0 && top_y1 > top_y0 {
                     renderer.fill_quad(
                         Quad {
                             bounds: Rectangle {
                                 x: line_x0,
-                                y: row_y,
+                                y: top_y0,
                                 width: line_w,
-                                height: top_h,
+                                height: top_y1 - top_y0,
                             },
                             border: Border::default(),
                             shadow: Shadow::default(),
@@ -372,15 +373,16 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                     ThemeTokens::DIVIDER
                 };
                 let bot_y = row_y + ROW_HEIGHT - 1.0;
-                let bot_h = (visible.y + visible.height - bot_y - 1e-3).min(1.0);
-                if line_w > 0.0 && bot_y >= visible.y && bot_h > 0.0 {
+                let bot_y0 = bot_y.max(visible.y);
+                let bot_y1 = (bot_y + 1.0).min(visible.y + visible.height - 1e-3);
+                if line_w > 0.0 && bot_y1 > bot_y0 {
                     renderer.fill_quad(
                         Quad {
                             bounds: Rectangle {
                                 x: line_x0,
-                                y: bot_y,
+                                y: bot_y0,
                                 width: line_w,
-                                height: bot_h,
+                                height: bot_y1 - bot_y0,
                             },
                             border: Border::default(),
                             shadow: Shadow::default(),
