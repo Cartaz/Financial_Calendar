@@ -1077,6 +1077,7 @@ impl FinancialCalendarApp {
             .min_width(78.0)
             .opacity(if enabled { 1.0 } else { 0.4 })
             .interactive(!checked && enabled)
+            .baked_plate(!self.hidpi)
             .into()
     }
 
@@ -1221,6 +1222,7 @@ impl FinancialCalendarApp {
             .width(Length::FillPortion(1))
             .height(Length::Fixed(62.0))
             .interactive(!is_active)
+            .baked_plate(!self.hidpi)
             .into();
 
             let wrapped = tooltip(
