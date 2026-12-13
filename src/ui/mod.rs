@@ -702,7 +702,24 @@ impl FinancialCalendarApp {
                     Err(err) => return self.show_feedback(err),
                 };
                 self.focused_header = Some(index);
-                self.rebuild_view();
+                let prev_top: Vec<(String, String)> = self
+                    .view
+                    .rows
+                    .iter()
+                    .take(15)
+                    .map(|r| (r.event_name.clone(), r.utc_dt.clone()))
+                    .collect();
+                self.view.resort(col_key, next_dir);
+                if self
+                    .view
+                    .rows
+                    .iter()
+                    .take(15)
+                    .zip(prev_top.iter())
+                    .any(|(a, (name, dt))| a.event_name != *name || a.utc_dt != *dt)
+                {
+                    self.table_coalesce_rev = self.table_coalesce_rev.wrapping_add(1);
+                }
                 save_task
             }
             Message::MoveColumn { old, new, shown } => {
@@ -721,7 +738,8 @@ impl FinancialCalendarApp {
                     Err(err) => return self.show_feedback(err),
                 };
                 self.focused_header = Some(new);
-                self.rebuild_view_preserve_partial_damage();
+                self.view
+                    .reorder_columns(self.settings.data.column_order(active));
                 save_task
             }
             Message::FocusHeader(col) => {

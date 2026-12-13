@@ -105,6 +105,35 @@ pub struct CalendarView {
     pub active_source: ActiveSource,
     pub sort_key: String,
     pub sort_direction: String,
+    /// Original chronological rank (`0..rows.len()`) before any column sort, so in-place
+    /// re-sorting preserves the exact chronological tie-breaking of `build_calendar_view`.
+    row_chron_order: Vec<usize>,
+}
+
+impl CalendarView {
+    /// Re-sort existing rows in place with exact chronological tie-breaking parity against
+    /// `build_calendar_view`, avoiding full event filtering, timestamp formatting and dedup.
+    pub fn resort(&mut self, sort_key: &str, sort_direction: &str) {
+        let rows = std::mem::take(&mut self.rows);
+        let order = std::mem::take(&mut self.row_chron_order);
+        let (rows, order) =
+            sort_rows_with_order(rows, order, sort_key, sort_direction == "desc");
+        self.rows = rows;
+        self.row_chron_order = order;
+        self.sort_key.clear();
+        self.sort_key.push_str(sort_key);
+        self.sort_direction.clear();
+        self.sort_direction.push_str(sort_direction);
+    }
+
+    /// Update displayed column order in place without rebuilding rows.
+    pub fn reorder_columns(&mut self, order: &[usize]) {
+        let base_cols = columns_for(self.active_source);
+        self.columns = order
+            .iter()
+            .filter_map(|&idx| base_cols.get(idx).copied())
+            .collect();
+    }
 }
 
 pub fn countdown(seconds: f64) -> String {
@@ -394,56 +423,87 @@ fn is_numeric_column(key: &str) -> bool {
     matches!(key, "actual" | "forecast" | "previous" | "deviation")
 }
 
-/// Sort view rows by column key; empty/non-numeric economic values ALWAYS sort last.
-pub fn sort_rows(mut rows: Vec<ViewRow>, key: &str, descending: bool) -> Vec<ViewRow> {
+fn sort_rows_with_order(
+    rows: Vec<ViewRow>,
+    order: Vec<usize>,
+    key: &str,
+    descending: bool,
+) -> (Vec<ViewRow>, Vec<usize>) {
+    debug_assert_eq!(rows.len(), order.len());
+    let mut paired: Vec<(usize, ViewRow)> = order.into_iter().zip(rows).collect();
+
+    if key.is_empty() {
+        paired.sort_by_key(|(orig, _)| *orig);
+        return paired.into_iter().map(|(o, r)| (r, o)).unzip();
+    }
+
     if key == "impact" {
-        rows.sort_by(|a, b| {
+        paired.sort_by(|(oa, a), (ob, b)| {
             let ord = a.impact.rank().cmp(&b.impact.rank());
-            if descending { ord.reverse() } else { ord }
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| oa.cmp(ob))
         });
-        return rows;
+        return paired.into_iter().map(|(o, r)| (r, o)).unzip();
     }
 
     if key == "date" {
-        rows.sort_by(|a, b| {
+        paired.sort_by(|(oa, a), (ob, b)| {
             let ord = a.date.rsplit('/').cmp(b.date.rsplit('/'));
-            if descending { ord.reverse() } else { ord }
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| oa.cmp(ob))
         });
-        return rows;
+        return paired.into_iter().map(|(o, r)| (r, o)).unzip();
     }
 
     if is_numeric_column(key) {
-        let mut numeric: Vec<(f64, ViewRow)> = Vec::with_capacity(rows.len());
-        let mut non_numeric: Vec<ViewRow> = Vec::new();
-        for row in rows {
+        let mut numeric: Vec<(f64, usize, ViewRow)> = Vec::with_capacity(paired.len());
+        let mut non_numeric: Vec<(usize, ViewRow)> = Vec::new();
+        for (orig, row) in paired {
             if let Some(val) = parse_economic_numeric(row.cell_value(key)) {
-                numeric.push((val, row));
+                numeric.push((val, orig, row));
             } else {
-                non_numeric.push(row);
+                non_numeric.push((orig, row));
             }
         }
-        numeric.sort_by(|(a, _), (b, _)| {
+        numeric.sort_by(|(a, oa, _), (b, ob, _)| {
             let ord = a.total_cmp(b);
-            if descending { ord.reverse() } else { ord }
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| oa.cmp(ob))
         });
-        let mut out: Vec<ViewRow> = numeric.into_iter().map(|(_, r)| r).collect();
-        out.extend(non_numeric);
-        return out;
+        non_numeric.sort_by_key(|(o, _)| *o);
+        let mut out_rows = Vec::with_capacity(numeric.len() + non_numeric.len());
+        let mut out_order = Vec::with_capacity(numeric.len() + non_numeric.len());
+        for (_, o, r) in numeric {
+            out_rows.push(r);
+            out_order.push(o);
+        }
+        for (o, r) in non_numeric {
+            out_rows.push(r);
+            out_order.push(o);
+        }
+        return (out_rows, out_order);
     }
 
     // Schwartzian transform: compute each natural sort key once O(N) instead of O(N log N).
-    let mut keyed: Vec<(Vec<NaturalPart>, ViewRow)> = rows
+    let mut keyed: Vec<(Vec<NaturalPart>, usize, ViewRow)> = paired
         .into_iter()
-        .map(|row| {
+        .map(|(orig, row)| {
             let k = natural_key(row.cell_value(key));
-            (k, row)
+            (k, orig, row)
         })
         .collect();
-    keyed.sort_by(|(ka, _), (kb, _)| {
+    keyed.sort_by(|(ka, oa, _), (kb, ob, _)| {
         let ord = ka.cmp(kb);
-        if descending { ord.reverse() } else { ord }
+        let ord = if descending { ord.reverse() } else { ord };
+        ord.then_with(|| oa.cmp(ob))
     });
-    keyed.into_iter().map(|(_, row)| row).collect()
+    keyed.into_iter().map(|(_, o, r)| (r, o)).unzip()
+}
+
+/// Sort view rows by column key; empty/non-numeric economic values ALWAYS sort last.
+pub fn sort_rows(rows: Vec<ViewRow>, key: &str, descending: bool) -> Vec<ViewRow> {
+    let order: Vec<usize> = (0..rows.len()).collect();
+    sort_rows_with_order(rows, order, key, descending).0
 }
 
 fn filter_source_events_with_ts(
@@ -648,8 +708,10 @@ pub fn build_calendar_view(
 
     let sort_key = settings.sort_key(active).to_string();
     let sort_direction = settings.sort_direction(active).to_string();
+    let mut row_chron_order: Vec<usize> = (0..rows.len()).collect();
     if !sort_key.is_empty() {
-        rows = sort_rows(rows, &sort_key, sort_direction == "desc");
+        (rows, row_chron_order) =
+            sort_rows_with_order(rows, row_chron_order, &sort_key, sort_direction == "desc");
     }
 
     let base_cols = columns_for(active);
@@ -768,6 +830,7 @@ pub fn build_calendar_view(
         active_source: active,
         sort_key,
         sort_direction,
+        row_chron_order,
     }
 }
 
@@ -844,5 +907,72 @@ mod tests {
         assert!(
             crate::core::timezones::normalize_iso_to_utc("0000-12-31T23:59:59.25Z", "x").is_err()
         );
+    }
+
+    #[test]
+    fn resort_in_place_matches_full_build_calendar_view_across_all_keys() {
+        let now: Timestamp = "2026-06-15T12:00:00Z".parse().unwrap();
+        let make_ev = |mins: i64, country: &str, impact: ImpactLevel, name: &str, actual: &str| {
+            let ts = now + SignedDuration::from_mins(mins);
+            CalendarEvent {
+                time: "12:00".to_string(),
+                country: country.to_string(),
+                impact,
+                event_name: name.to_string(),
+                actual: actual.to_string(),
+                forecast: "1.0%".to_string(),
+                previous: "0.9%".to_string(),
+                date: "15/06/2026".to_string(),
+                utc_dt: format!("{ts}"),
+                deviation: String::new(),
+                source: CalendarSource::ForexFactory,
+            }
+        };
+        let events = vec![
+            make_ev(10, "USA", ImpactLevel::High, "CPI 10", ""),
+            make_ev(20, "EUR", ImpactLevel::High, "CPI 2", "1.2%"),
+            make_ev(30, "USA", ImpactLevel::Mid, "CPI 10", ""),
+            make_ev(40, "GBP", ImpactLevel::Low, "PMI", "-0.5%"),
+            make_ev(50, "EUR", ImpactLevel::High, "GDP", "1.2%"),
+            make_ev(60, "USA", ImpactLevel::Mid, "Retail Sales", "N/A"),
+        ];
+        let mut sources = HashMap::new();
+        sources.insert(
+            CalendarSource::ForexFactory,
+            SourceState {
+                events,
+                origin: DataOrigin::Cache,
+                last_refresh: "2026-06-15T11:55:00Z".to_string(),
+                error: String::new(),
+                refreshing: false,
+            },
+        );
+        let mut settings = UserSettings::default();
+        settings.active_source = "forexfactory".to_string();
+        settings.timezone_name = "UTC".to_string();
+
+        let mut view = build_calendar_view(&sources, &settings, "", QuickRange::All, Some(now));
+        for &(key, dir) in &[
+            ("actual", "asc"),
+            ("actual", "desc"),
+            ("event_name", "asc"),
+            ("event_name", "desc"),
+            ("impact", "desc"),
+            ("impact", "asc"),
+            ("country", "asc"),
+            ("date", "desc"),
+            ("actual", "asc"),
+            ("", "asc"),
+        ] {
+            settings.set_sort(ActiveSource::ForexFactory, key.to_string(), dir.to_string());
+            view.resort(key, dir);
+            let rebuilt = build_calendar_view(&sources, &settings, "", QuickRange::All, Some(now));
+            assert_eq!(
+                view.rows, rebuilt.rows,
+                "in-place resort disagreed with full rebuild for ({key}, {dir})"
+            );
+            assert_eq!(view.sort_key, rebuilt.sort_key);
+            assert_eq!(view.sort_direction, rebuilt.sort_direction);
+        }
     }
 }
