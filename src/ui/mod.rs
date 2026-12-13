@@ -1297,6 +1297,7 @@ impl FinancialCalendarApp {
         V: std::borrow::Borrow<T> + 'a,
         F: Fn(T) -> Message + 'a,
     {
+        let baked = !self.hidpi;
         let picker = pick_list(options, selected, on_selected)
             .width(Length::Fill)
             .padding(Padding {
@@ -1308,15 +1309,24 @@ impl FinancialCalendarApp {
             .text_size(13)
             .text_line_height(LH_13)
             .handle(pick_list::Handle::None)
-            .style(styles::neu_pick_list)
+            .style(if baked {
+                styles::neu_pick_list_baked
+            } else {
+                styles::neu_pick_list
+            })
             .menu_style(styles::neu_pick_list_menu);
 
-        neu_raised_soft(ComboChevron::new(picker, self.chevron_handle.clone()))
-            .radius(ThemeTokens::CONTROL_RADIUS)
-            .width(Length::Fixed(width))
-            .height(Length::Fixed(40.0))
-            .interactive(true)
-            .into()
+        neu_raised_soft(ComboChevron::new(
+            picker,
+            self.chevron_handle.clone(),
+            baked,
+        ))
+        .radius(ThemeTokens::CONTROL_RADIUS)
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(40.0))
+        .interactive(true)
+        .baked_plate(baked)
+        .into()
     }
 
     pub fn view(&self) -> Element<'_, Message> {

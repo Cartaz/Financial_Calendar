@@ -1,8 +1,22 @@
 //! Exact `iced` widget styles matching `ui/qml/*.qml`.
 
+use std::cell::Cell;
+
 use iced::widget::{button, container, pick_list, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 use suite_ui::theme::ThemeTokens;
+
+thread_local! {
+    static PICK_LIST_OPENED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn reset_pick_list_opened() {
+    PICK_LIST_OPENED.with(|flag| flag.set(false));
+}
+
+pub fn take_pick_list_opened() -> bool {
+    PICK_LIST_OPENED.with(|flag| flag.replace(false))
+}
 
 /// Transparent button style when wrapped inside `NeuSurface`.
 pub fn neu_button_inner(
@@ -42,6 +56,26 @@ pub fn neu_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::St
                 Color::TRANSPARENT
             },
             width: if focused_or_open { 1.0 } else { 0.0 },
+            radius: ThemeTokens::CONTROL_RADIUS.into(),
+        },
+    }
+}
+
+/// Variant of `neu_pick_list` for 1x baked-plate combos: reports `Opened` via thread-local
+/// flag so `ComboChevron` draws the 1px accent ring on top of the baked plate only while open,
+/// avoiding an occluded rounded-rect border pass and keeping closed combos layer-free.
+pub fn neu_pick_list_baked(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    if matches!(status, pick_list::Status::Opened) {
+        PICK_LIST_OPENED.with(|flag| flag.set(true));
+    }
+    pick_list::Style {
+        text_color: ThemeTokens::TEXT,
+        placeholder_color: ThemeTokens::MUTED,
+        handle_color: ThemeTokens::MUTED,
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: ThemeTokens::CONTROL_RADIUS.into(),
         },
     }

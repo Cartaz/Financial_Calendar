@@ -18,6 +18,9 @@ use iced::{
     Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector,
     event, mouse,
 };
+use suite_ui::theme::ThemeTokens;
+
+use super::styles;
 
 /// Transparent wrapper that captures any mouse press, release or wheel event over its bounds.
 pub struct ModalShield<'a, Message> {
@@ -535,13 +538,19 @@ impl<'a, Message: 'a> From<ModalBackdrop<'a, Message>> for Element<'a, Message> 
 pub struct ComboChevron<'a, Message> {
     content: Element<'a, Message>,
     chevron: adv_image::Handle,
+    baked_open_border: bool,
 }
 
 impl<'a, Message> ComboChevron<'a, Message> {
-    pub fn new(content: impl Into<Element<'a, Message>>, chevron: adv_image::Handle) -> Self {
+    pub fn new(
+        content: impl Into<Element<'a, Message>>,
+        chevron: adv_image::Handle,
+        baked_open_border: bool,
+    ) -> Self {
         Self {
             content: content.into(),
             chevron,
+            baked_open_border,
         }
     }
 }
@@ -638,6 +647,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ComboChevron<'_, 
     ) {
         use iced::advanced::image::Renderer as ImageRenderer;
 
+        if self.baked_open_border {
+            styles::reset_pick_list_opened();
+        }
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -664,6 +676,28 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ComboChevron<'_, 
             },
             chevron_bounds,
         );
+        if self.baked_open_border && styles::take_pick_list_opened() {
+            let layer_bounds = Rectangle {
+                x: bounds.x - 1.0,
+                y: bounds.y - 1.0,
+                width: bounds.width + 2.0,
+                height: bounds.height + 2.0,
+            };
+            renderer.with_layer(layer_bounds, |renderer| {
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        border: Border {
+                            color: ThemeTokens::ACCENT,
+                            width: 1.0,
+                            radius: ThemeTokens::CONTROL_RADIUS.into(),
+                        },
+                        shadow: Shadow::default(),
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                );
+            });
+        }
     }
 
     fn overlay<'b>(
