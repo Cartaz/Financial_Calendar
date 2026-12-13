@@ -10,10 +10,10 @@
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
-use iced::advanced::renderer;
+use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree};
-use iced::advanced::{Clipboard, Shell, Widget};
-use iced::{Element, Event, Length, Rectangle, Size, Vector, event, mouse};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
+use iced::{Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, event, mouse};
 
 /// Transparent wrapper that captures any mouse press, release or wheel event over its bounds.
 pub struct ModalShield<'a, Message> {
@@ -305,5 +305,248 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalBase<'_, Mes
 impl<'a, Message: 'a> From<ModalBase<'a, Message>> for Element<'a, Message> {
     fn from(base: ModalBase<'a, Message>) -> Self {
         Self::new(base)
+    }
+}
+
+/// Full-viewport modal backdrop that centers an opaque rounded dialog (`content`) and paints
+/// the translucent dim color as 4 non-overlapping quads strictly inside the layer bounds,
+/// skipping the opaque interior of the dialog.
+///
+/// Keeping right/bottom coordinates inset by `1e-3` avoids an `iced_core` 0.13 `Rectangle::is_within`
+/// strict-`<` miss that otherwise forces `tiny-skia` through its 2x slower masked pipeline on
+/// every full-screen backdrop pixel, while leaving 1x/2x antialiased pixel output bit-identical.
+pub struct ModalBackdrop<'a, Message> {
+    content: Element<'a, Message>,
+    color: Color,
+    hole_radius: f32,
+}
+
+impl<'a, Message> ModalBackdrop<'a, Message> {
+    pub fn new(content: impl Into<Element<'a, Message>>, color: Color, hole_radius: f32) -> Self {
+        Self {
+            content: content.into(),
+            color,
+            hole_radius,
+        }
+    }
+}
+
+fn backdrop_quads(outer: Rectangle, child: Rectangle, hole_radius: f32) -> ([Rectangle; 4], usize) {
+    // Inset right/bottom strictly below `outer.x + outer.width` (above 1 f32 ULP up to 8K)
+    // so `physical_bounds.is_within(&clip_bounds)` holds at 1x and HiDPI scales.
+    const EPS: f32 = 1e-3;
+    let x0 = outer.x;
+    let y0 = outer.y;
+    let x1 = (outer.x + outer.width - EPS).max(x0);
+    let y1 = (outer.y + outer.height - EPS).max(y0);
+    let full = Rectangle {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+
+    // Stay >= 1 logical px inside vertical edges and >= corner radius inside rounded top/bottom
+    // so the opaque dialog fills 100% of the skipped hole at both 1x and HiDPI scales.
+    let hole_l = (child.x + 1.0).ceil().clamp(x0, x1);
+    let hole_r = (child.x + child.width - 1.0).floor().clamp(x0, x1);
+    let hole_t = (child.y + hole_radius).ceil().clamp(y0, y1);
+    let hole_b = (child.y + child.height - hole_radius).floor().clamp(y0, y1);
+
+    if hole_r <= hole_l || hole_b <= hole_t {
+        return ([full, full, full, full], usize::from(full.width > 0.0 && full.height > 0.0));
+    }
+
+    let mut out = [Rectangle::default(); 4];
+    let mut n = 0;
+    let mut push = |x: f32, y: f32, w: f32, h: f32| {
+        if w > 0.0 && h > 0.0 {
+            out[n] = Rectangle {
+                x,
+                y,
+                width: w,
+                height: h,
+            };
+            n += 1;
+        }
+    };
+    push(x0, y0, x1 - x0, hole_t - y0);
+    push(x0, hole_b, x1 - x0, y1 - hole_b);
+    push(x0, hole_t, hole_l - x0, hole_b - hole_t);
+    push(hole_r, hole_t, x1 - hole_r, hole_b - hole_t);
+    (out, n)
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalBackdrop<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
+        let child_limits = layout::Limits::new(Size::ZERO, max);
+        let mut child = self
+            .content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, &child_limits);
+        let child_size = child.size();
+        let offset = Point::new(
+            ((max.width - child_size.width) * 0.5).max(0.0),
+            ((max.height - child_size.height) * 0.5).max(0.0),
+        );
+        child.move_to_mut(offset);
+        layout::Node::with_children(max, vec![child])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap();
+        let (quads, count) = backdrop_quads(layout.bounds(), child_layout.bounds(), self.hole_radius);
+        for &bounds in &quads[..count] {
+            renderer.fill_quad(
+                Quad {
+                    bounds,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                },
+                Background::Color(self.color),
+            );
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child_layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<ModalBackdrop<'a, Message>> for Element<'a, Message> {
+    fn from(backdrop: ModalBackdrop<'a, Message>) -> Self {
+        Self::new(backdrop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_quads_stay_strictly_within_outer_and_disjoint() {
+        let outer = Rectangle::new(Point::ORIGIN, Size::new(1370.0, 820.0));
+        let child = Rectangle::new(Point::new(455.0, 179.5), Size::new(460.0, 461.0));
+        let (quads, count) = backdrop_quads(outer, child, 28.0);
+        assert_eq!(count, 4);
+        for &q in &quads[..count] {
+            assert!(q.is_within(&outer), "{q:?} must satisfy iced_core is_within");
+            let scaled = q * iced::Transformation::scale(2.0);
+            let outer_2x = outer * iced::Transformation::scale(2.0);
+            assert!(
+                scaled.is_within(&outer_2x),
+                "{scaled:?} must satisfy is_within at 2x HiDPI"
+            );
+        }
+        for i in 0..count {
+            for j in (i + 1)..count {
+                assert!(
+                    quads[i].intersection(&quads[j]).is_none(),
+                    "strips {i} and {j} must not overlap"
+                );
+            }
+        }
     }
 }

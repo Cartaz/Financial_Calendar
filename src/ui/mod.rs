@@ -21,8 +21,8 @@ use iced::widget::{
     opaque, pick_list, row, scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Point, Size,
-    Subscription, Task, event, window,
+    Alignment, Border, Color, Element, Font, Length, Padding, Pixels, Point, Size, Subscription,
+    Task, event, window,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::header::TableHeader;
 use self::log_view::VirtualLogView;
-use self::modal_shield::{ModalBase, ModalShield};
+use self::modal_shield::{ModalBackdrop, ModalBase, ModalShield};
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::present_epoch::PresentEpoch;
 use self::table::VirtualTable;
@@ -1594,17 +1594,11 @@ impl FinancialCalendarApp {
             .padding(26)
             .style(styles::modal_box);
 
-        let backdrop = mouse_area(
-            container(opaque(popup))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(MODAL_BACKDROP)),
-                    ..Default::default()
-                }),
-        )
+        let backdrop = mouse_area(ModalBackdrop::new(
+            opaque(popup),
+            MODAL_BACKDROP,
+            ThemeTokens::PANEL_RADIUS,
+        ))
         .on_press(Message::CloseSettings);
 
         // Keep the table/header underneath from scrolling or hovering through the backdrop.
