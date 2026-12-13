@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.1.1] - 2026-12-13
+
+### Prestazioni 120 Hz e I/O asincrono
+- **25/25 interazioni rapide (`instant`) sotto `7,0 ms` p99** (target 120 Hz rigoroso `< 8,334 ms`, margine verde > 1,4 ms; confronti `N = 1000` campioni su stesso harness a doppio buffer e host scarico):
+  - Peggior `instant` p99: **9,56 → 6,85 ms (−28,4%)**; `settings-modal-open`: **9,56 → 6,76 ms (−29,3%)**; `source-switch-tab`: **8,25 → 4,34 ms (−47,4%)**; `sort-column-natural`: **6,49 → 2,57 ms (−60,4%)**; `sort-column-numeric`: **6,36 → 2,37 ms (−62,8%)**; `header-column-move`: **5,54 → 1,67 ms (−69,8%)**; `filter-impact-change`: **6,96 → 2,37 ms (−65,9%)**; `filter-region-change`: **5,58 → 2,32 ms (−58,4%)**; `settings-commit-tz`: **5,93 → 2,02 ms (−65,9%)**; `settings-typing-keystroke`: **1,61 → 0,70 ms (−56,7%)**; `logs-panel-toggle`: **5,06 → 3,77 ms (−25,4%)**; `cold-start-first-paint`: **23,71 → 20,82 ms (−12,2%)**.
+- **RAM**: picco RSS ridotto (**59,3 → 57,9 MB**, PSS di picco **55,4 → 54,0 MB**, private dirty di picco **38,6 → 36,8 MB**), RSS finale invariata (**56,2 → 56,1 MB**), zero leak live heap su 80 cicli di resize (`0,0 KB/ciclo`).
+- **Rendering `tiny-skia` a 120 Hz**:
+  - `ModalBackdrop`: sfondo modale suddiviso in 4 strisce disgiunte attorno alla finestra opaca con inset `1e-3`, evitando il fallback mascherato di `iced_core::Rectangle::is_within` (2,1× più lento).
+  - Baking `1×` di piastra/bordo/bevel nelle immagini RGBA cachate di `NeuSurface` per bottoni, tab sorgente e `pick_list` (con bordo `ACCENT` on-demand a menu aperto); su schermi HiDPI (`2×`) resta attivo il path vettoriale. Layer per frame ridotti da `27 → 8` sul modale impostazioni, `21 → 7` sulla UI base e `19 → 5` in resize.
+  - `ComboChevron` inline al posto di `stack!`, ritaglio verticale delle ombre dell'header sul clip visibile (`−27%` pixel ombra) e clamping dei separatori in `VirtualTable` per evitare il percorso mascherato.
+- **Zero I/O disco sul thread UI**:
+  - Persistenza `settings.json`, cache `calendar_*.json` ed export CSV/ICS spostati su `tokio::task::spawn_blocking` con coalescenza, guardie a sequenza monotona anti-race e flush sincrono garantito alla chiusura; `ui_block_p99_ms` ridotto da **4,18–4,92 ms** (fino a 28 ms sotto contesa disco) a **1,03–1,22 ms (−73/−76%)**.
+- **Core in-place**:
+  - `CalendarView::resort` (con tie-breaking cronologico originale deterministico) e `CalendarView::reorder_columns` in place senza ricostruire l'intera vista su ordinamento e spostamento colonne.
+
+### Correzioni e verifiche
+- Parità visiva verificata contro `v2.1.0` su 29 stati: max diff `4/255` a `1×` (buffer age 1, 2 e 3 senza frame stantii), max diff `1/255` a `2×` HiDPI, `0` pixel di leak su hover modale e rotella header.
+- Clamping dei bordi superiore e inferiore in `VirtualTable` anche per scroll frazionari da touchpad; 26/26 test (`16` unit + `10` parity) verdi.
+
 ## [2.1.0] - 2026-12-10
 
 ### Prestazioni 60 Hz e RAM

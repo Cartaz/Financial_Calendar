@@ -1,6 +1,6 @@
 # Financial Calendar
 
-Calendari economici **ForexFactory/Faireconomy** e **FXStreet** in un'applicazione desktop **Rust nativa** (`iced` + `tiny-skia`) con design system **Dark Neumorphism**. Versione **2.1.0**.
+Calendari economici **ForexFactory/Faireconomy** e **FXStreet** in un'applicazione desktop **Rust nativa** (`iced` + `tiny-skia`) con design system **Dark Neumorphism**. Versione **2.1.1**.
 
 ## Installazione e avvio
 

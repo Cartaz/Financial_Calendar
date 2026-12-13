@@ -97,3 +97,22 @@ Legenda: **[V]** = verificato (eseguito, misurato o letto riga per riga), **[S]*
    - Una regressione vera trovata e corretta. Nell'A/B l'hover dell'header era a +7% contro iter-16; misurando con l'epoca accesa e spenta, circa +2,5% (0,1 ms) veniva dal layer dedicato di `PresentEpoch` e il resto era rumore tra sessioni. Con il quad nel layer radice l'A/B torna a +0,8% (vedi A4).
 5. **Code review** (livello high) e correzione di R1–R7. *Eseguito*.
 6. **Più invasivo, da fare dopo** (~1–2 giorni): passaggio a iced 0.14 (PR #20), poi eliminazione di `PresentEpoch` e degli hack sub-pixel sui layer, con riscrittura dei widget custom sulla nuova API.
+
+## Ottimizzazioni 120 Hz / RAM (v2.1.1, 13 dicembre 2026)
+
+Passata di ottimizzazione dedicata sul branch `perf/optimize-120hz-ram` (7 iterazioni mantenute, 1 iterazione scartata e revertita) per portare tutte le 25 interazioni rapide sotto il frame budget **120 Hz (`8,334 ms` p99)** senza regressioni RAM o visive, mantenendo il backend CPU `tiny-skia` (scelta preferita rispetto a `wgpu` per preservare ~34 MB di RSS idle e avvio a ~20 ms).
+
+- **Iterazioni mantenute (`iter-01`..`iter-07`)**:
+  1. `ModalBackdrop` a 4 strisce disgiunte con inset `1e-3` contro il `<` stretto di `iced_core 0.13` `Rectangle::is_within`.
+  2. Baking `1×` della piastra `SURFACE`/`DIVIDER` e bevel `Inset` in `NeuSurface` per bottoni e tab sorgente (`!hidpi`, path vettoriale preservato su HiDPI).
+  3. Salvataggio asincrono coalescente di `settings.json` su `spawn_blocking` con sequenza monotona e flush sincrono alla chiusura.
+  4. `ComboChevron` inline (`−5` layer), pre-crop verticale ombre `TableHeader` (`−27%` pixel) e clamp dei quad separatori in `VirtualTable`.
+  5. `CalendarView::resort` e `CalendarView::reorder_columns` in place con rango cronologico originale per parità esatta di tie-breaking.
+  6. Export CSV/ICS e salvataggio cache JSON off-UI-thread su `spawn_blocking` con sequenza monotona anti-race e flush in chiusura (`ui_block_p99_ms`: `4,18–4,92 ms → 1,03–1,22 ms`).
+  7. Baking `1×` delle 5 `pick_list` (`neu_combo`) in `NeuSurface` con layer bordo `ACCENT` on-demand solo a menu aperto (`settings-modal-open`: `27 → 8` layer, base `21 → 7`, resize `19 → 5`).
+- **Iterazione scartata (`iter-08`)**: inlining dell'anello a 8 pezzi della card nel layer radice con crop dinamico su `crop_bottom`; revertita perché spostava gli indici immagine al toggle del pannello log (`logs-panel-toggle`: `3,56/4,36 ms → 9,28/11,77 ms`, da 3 a 6 damage rect).
+- **Risultati apples-to-apples (`N = 1000`, stesso harness a doppio buffer, P-core 6, host scarico 54 °C)**:
+  - **25/25 `instant` < 7,0 ms p99** (peggior p99: `9,56 → 6,85 ms`; `settings-modal-open`: `9,56 → 6,76 ms`).
+  - RAM: picco RSS `59,3 → 57,9 MB` (`−1,4 MB`), PSS di picco `55,4 → 54,0 MB`, RSS finale `56,2 → 56,1 MB`.
+  - Il sospetto leak segnalato su `window-resize-step` (presente identico in `v2.1.0`) è stato verificato come artefatto dell'harness (il loop a 20 cicli cresce monotonicamente da `1200×720` a `1523×929` espandendo gli swapchain pixmap di `HeadlessHost`); su 80 cicli di resize ripristinati a `1370×820`, l'heap live misura `0,0 KB/ciclo`.
+- **Audit e parità visiva**: aggiunte guardie a sequenza monotona su `SettingsStore` contro scritture stale in chiusura e clamping del bordo superiore/inferiore in `VirtualTable` per scroll frazionari. Parità visiva contro `v2.1.0` su 29 stati: max diff `4/255` a `1×` (buffer age 1/2/3, zero frame stantii), `1/255` a `2×` HiDPI, `0` pixel di leak su hover modale e rotella header.
