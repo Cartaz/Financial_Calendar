@@ -15,8 +15,8 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
 use iced::{
-    Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, event,
-    mouse,
+    Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector,
+    event, mouse,
 };
 
 /// Transparent wrapper that captures any mouse press, release or wheel event over its bounds.
@@ -358,7 +358,10 @@ fn backdrop_quads(outer: Rectangle, child: Rectangle, hole_radius: f32) -> ([Rec
     let hole_b = (child.y + child.height - hole_radius).floor().clamp(y0, y1);
 
     if hole_r <= hole_l || hole_b <= hole_t {
-        return ([full, full, full, full], usize::from(full.width > 0.0 && full.height > 0.0));
+        return (
+            [full, full, full, full],
+            usize::from(full.width > 0.0 && full.height > 0.0),
+        );
     }
 
     let mut out = [Rectangle::default(); 4];
@@ -402,10 +405,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalBackdrop<'_,
     ) -> layout::Node {
         let max = limits.resolve(Length::Fill, Length::Fill, Size::ZERO);
         let child_limits = layout::Limits::new(Size::ZERO, max);
-        let mut child = self
-            .content
-            .as_widget()
-            .layout(&mut tree.children[0], renderer, &child_limits);
+        let mut child =
+            self.content
+                .as_widget()
+                .layout(&mut tree.children[0], renderer, &child_limits);
         let child_size = child.size();
         let offset = Point::new(
             ((max.width - child_size.width) * 0.5).max(0.0),
@@ -481,7 +484,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalBackdrop<'_,
         viewport: &Rectangle,
     ) {
         let child_layout = layout.children().next().unwrap();
-        let (quads, count) = backdrop_quads(layout.bounds(), child_layout.bounds(), self.hole_radius);
+        let (quads, count) =
+            backdrop_quads(layout.bounds(), child_layout.bounds(), self.hole_radius);
         for &bounds in &quads[..count] {
             renderer.fill_quad(
                 Quad {
@@ -692,7 +696,10 @@ mod tests {
         let (quads, count) = backdrop_quads(outer, child, 28.0);
         assert_eq!(count, 4);
         for &q in &quads[..count] {
-            assert!(q.is_within(&outer), "{q:?} must satisfy iced_core is_within");
+            assert!(
+                q.is_within(&outer),
+                "{q:?} must satisfy iced_core is_within"
+            );
             let scaled = q * iced::Transformation::scale(2.0);
             let outer_2x = outer * iced::Transformation::scale(2.0);
             assert!(

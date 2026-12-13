@@ -484,7 +484,10 @@ pub(crate) fn small_shadow_for(
         let ct = ((clip_y_min.floor() as i32) - shadow_top).max(0) as u32;
         let cb = (shadow_bot - (clip_y_max.ceil() as i32)).max(0) as u32;
         if ct + cb < full_h {
-            (ct.min(u16::MAX as u32) as u16, cb.min(u16::MAX as u32) as u16)
+            (
+                ct.min(u16::MAX as u32) as u16,
+                cb.min(u16::MAX as u32) as u16,
+            )
         } else {
             (0, 0)
         }
@@ -501,8 +504,7 @@ pub(crate) fn small_shadow_for(
         crop_top,
         crop_bot,
     };
-    let handle =
-        SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
+    let handle = SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
     let shadow_bounds = Rectangle {
         x: (raw_x - extra_x as i32) as f32,
         y: (shadow_top + i32::from(crop_top)) as f32,
@@ -999,7 +1001,8 @@ fn rasterize_dual_shadow(
     let extra_y = u32::from((parity >> 1) & 1);
     let full_w = w.saturating_add(pad * 2 + extra_x).max(2);
     let full_h = h.saturating_add(pad * 2 + extra_y).max(2);
-    let scale = if !baked_plate && crop_top == 0 && crop_bot == 0 && (full_w > 500 || full_h > 500) {
+    let scale = if !baked_plate && crop_top == 0 && crop_bot == 0 && (full_w > 500 || full_h > 500)
+    {
         2u32
     } else {
         1u32
@@ -1984,14 +1987,8 @@ mod tests {
         let r = ThemeTokens::CONTROL_RADIUS;
         let p = NeuKind::RaisedSoft.shadow_params().unwrap();
         let mut cache = ShadowCache::new(24, 2);
-        let wide = cache.get_or_build_wide(
-            w,
-            h,
-            (r * 10.0) as u16,
-            NeuKind::RaisedSoft,
-            Some(p),
-            false,
-        );
+        let wide =
+            cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, Some(p), false);
         let reference = rasterize_dual_shadow(w, h, r, 0, p, false, 0, 0);
         let (ww, wh, w_px) = extract_rgba(&wide);
         let (rw, rh, r_px) = extract_rgba(&reference);

@@ -128,6 +128,16 @@ pub enum Message {
         format: &'static str,
         path: Option<PathBuf>,
     },
+    ExportCompleted {
+        format: &'static str,
+        path: PathBuf,
+        result: Result<usize, String>,
+    },
+    CacheSaved {
+        source: CalendarSource,
+        seq: u64,
+        result: Result<(), String>,
+    },
     // Timers & lifecycle
     ClockTick,
     AutoRefreshTick,
@@ -151,6 +161,8 @@ pub struct FinancialCalendarApp {
     settings_save_in_flight: Arc<AtomicBool>,
     settings_dirty: bool,
     cache: CalendarCache,
+    cache_save_seq: u64,
+    pending_cache_saves: HashMap<CalendarSource, u64>,
     http_client: reqwest::Client,
     notifier: DesktopNotifier,
     notification_policy: NotificationPolicy,
@@ -285,6 +297,8 @@ impl FinancialCalendarApp {
             settings_save_in_flight: Arc::new(AtomicBool::new(false)),
             settings_dirty: false,
             cache,
+            cache_save_seq: 0,
+            pending_cache_saves: HashMap::new(),
             http_client,
             notifier,
             notification_policy: NotificationPolicy::default(),
@@ -554,6 +568,25 @@ impl FinancialCalendarApp {
         self.shutting_down = true;
         self.cancel.cancel();
         self.save_geometry_now();
+        let dirty_sources: Vec<CalendarSource> = self
+            .pending_cache_saves
+            .drain()
+            .map(|(src, _)| src)
+            .collect();
+        for src in dirty_sources {
+            if let Some(st) = self.sources.get(&src)
+                && !st.events.is_empty()
+                && !st.last_refresh.is_empty()
+            {
+                self.cache_save_seq = self.cache_save_seq.wrapping_add(1);
+                let _ = self.cache.save_sequenced(
+                    src,
+                    &st.events,
+                    &st.last_refresh,
+                    self.cache_save_seq,
+                );
+            }
+        }
         self.logs.info("Chiusura ordinata completata");
         iced::exit()
     }
@@ -572,12 +605,31 @@ impl FinancialCalendarApp {
                             self.logs.warn(warn);
                         }
                         let ts = format_utc_python_iso(Timestamp::now());
-                        if let Err(err) = self.cache.save(source, &outcome.events, &ts) {
-                            self.logs.warn(format!(
-                                "{}: impossibile aggiornare cache: {err}",
-                                source.as_str()
-                            ));
-                        }
+                        let events_for_cache = outcome.events.clone();
+                        let ts_for_cache = ts.clone();
+                        let cache = self.cache.clone();
+                        self.cache_save_seq = self.cache_save_seq.wrapping_add(1);
+                        let seq = self.cache_save_seq;
+                        self.pending_cache_saves.insert(source, seq);
+                        let cache_task = Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    cache.save_sequenced(
+                                        source,
+                                        &events_for_cache,
+                                        &ts_for_cache,
+                                        seq,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("task cache interrotto: {e}")))
+                            },
+                            move |result| Message::CacheSaved {
+                                source,
+                                seq,
+                                result,
+                            },
+                        );
                         let st = self.sources.entry(source).or_default();
                         st.events = outcome.events;
                         st.origin = DataOrigin::Network;
@@ -592,7 +644,7 @@ impl FinancialCalendarApp {
                             outcome.retries
                         ));
                         self.rebuild_view();
-                        return self.check_notifications();
+                        return Task::batch([cache_task, self.check_notifications()]);
                     }
                     Err(err) => {
                         let st = self.sources.entry(source).or_default();
@@ -868,15 +920,42 @@ impl FinancialCalendarApp {
                 )
             }
             Message::ExportPathChosen { format, path } => {
-                self.exporting = false;
                 let rows = self.pending_export_rows.take().unwrap_or_default();
                 if self.shutting_down {
+                    self.exporting = false;
                     return Task::none();
                 }
                 let Some(path) = path else {
+                    self.exporting = false;
                     return Task::none();
                 };
-                match write_export(&path, format, &rows) {
+                Task::perform(
+                    async move {
+                        let path_for_io = path.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            write_export(&path_for_io, format, &rows)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("task export interrotto: {e}")));
+                        (format, path, result)
+                    },
+                    |(format, path, result)| Message::ExportCompleted {
+                        format,
+                        path,
+                        result,
+                    },
+                )
+            }
+            Message::ExportCompleted {
+                format,
+                path,
+                result,
+            } => {
+                self.exporting = false;
+                if self.shutting_down {
+                    return Task::none();
+                }
+                match result {
                     Ok(written) => {
                         let msg = if format == "ics" {
                             format!("Esportati {written} eventi ICS in {}", path.display())
@@ -891,6 +970,22 @@ impl FinancialCalendarApp {
                         self.show_feedback(format!("Export non riuscito: {err}"))
                     }
                 }
+            }
+            Message::CacheSaved {
+                source,
+                seq,
+                result,
+            } => {
+                if self.pending_cache_saves.get(&source).copied() == Some(seq) {
+                    self.pending_cache_saves.remove(&source);
+                }
+                if let Err(err) = result {
+                    self.logs.warn(format!(
+                        "{}: impossibile aggiornare cache: {err}",
+                        source.as_str()
+                    ));
+                }
+                Task::none()
             }
             Message::ClockTick => {
                 self.rebuild_view();

@@ -116,8 +116,7 @@ impl CalendarView {
     pub fn resort(&mut self, sort_key: &str, sort_direction: &str) {
         let rows = std::mem::take(&mut self.rows);
         let order = std::mem::take(&mut self.row_chron_order);
-        let (rows, order) =
-            sort_rows_with_order(rows, order, sort_key, sort_direction == "desc");
+        let (rows, order) = sort_rows_with_order(rows, order, sort_key, sort_direction == "desc");
         self.rows = rows;
         self.row_chron_order = order;
         self.sort_key.clear();
@@ -947,9 +946,11 @@ mod tests {
                 refreshing: false,
             },
         );
-        let mut settings = UserSettings::default();
-        settings.active_source = "forexfactory".to_string();
-        settings.timezone_name = "UTC".to_string();
+        let mut settings = UserSettings {
+            active_source: "forexfactory".to_string(),
+            timezone_name: "UTC".to_string(),
+            ..UserSettings::default()
+        };
 
         let mut view = build_calendar_view(&sources, &settings, "", QuickRange::All, Some(now));
         for &(key, dir) in &[
