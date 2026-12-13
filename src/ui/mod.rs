@@ -11,6 +11,8 @@ mod text_metrics;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::advanced::image as adv_image;
@@ -61,7 +63,7 @@ use crate::core::event_matching::{EventIdentity, event_identity};
 use crate::core::exporters::write_export;
 use crate::core::models::{ActiveSource, CalendarEvent, CalendarSource, DataOrigin, QuickRange};
 use crate::core::notification_policy::NotificationPolicy;
-use crate::core::settings::{SettingsStore, normalize_selected_date};
+use crate::core::settings::{SettingsStore, UserSettings, normalize_selected_date};
 use crate::core::timezones::{format_utc_python_iso, resolve_timezone, validate_timezone};
 use crate::net::ScrapeOutcome;
 use crate::net::forexfactory::scrape_forexfactory;
@@ -136,6 +138,7 @@ pub enum Message {
     GeometrySettled(u64),
     /// Output scale factor, queried when the window opens and after it settles (monitor change).
     ScaleFactorChanged(f32),
+    SettingsSaved(Result<(), String>),
     KeyboardShortcut(Key, Modifiers),
     SignalQuit,
     Quit,
@@ -145,6 +148,8 @@ pub struct FinancialCalendarApp {
     xdg: XdgPaths,
     debug: bool,
     settings: SettingsStore,
+    settings_save_in_flight: Arc<AtomicBool>,
+    settings_dirty: bool,
     cache: CalendarCache,
     http_client: reqwest::Client,
     notifier: DesktopNotifier,
@@ -277,6 +282,8 @@ impl FinancialCalendarApp {
             xdg,
             debug: flags.debug,
             settings,
+            settings_save_in_flight: Arc::new(AtomicBool::new(false)),
+            settings_dirty: false,
             cache,
             http_client,
             notifier,
@@ -465,6 +472,49 @@ impl FinancialCalendarApp {
         Task::batch(tasks)
     }
 
+    fn spawn_settings_save(&mut self, json: String) -> Task<Message> {
+        struct InFlightReset(Arc<AtomicBool>);
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        self.settings_save_in_flight.store(true, Ordering::Release);
+        self.settings_dirty = false;
+        let in_flight = Arc::clone(&self.settings_save_in_flight);
+        let path = self.settings.path().to_path_buf();
+        let lock = self.settings.save_lock();
+        Task::perform(
+            async move {
+                let _reset = InFlightReset(in_flight);
+                tokio::task::spawn_blocking(move || {
+                    SettingsStore::write_serialized_locked(&path, &lock, &json)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Impossibile salvare la modifica: {e}")))
+            },
+            Message::SettingsSaved,
+        )
+    }
+
+    /// Validate and mutate settings synchronously on the UI thread, then persist `settings.json`
+    /// asynchronously on the blocking pool (coalesced & serialized via `save_lock`, flushed
+    /// synchronously on exit) so disk `fsync` never stalls a 120Hz frame.
+    fn mutate_settings(
+        &mut self,
+        f: impl FnOnce(&mut UserSettings) -> Result<(), String>,
+    ) -> Result<Task<Message>, String> {
+        let Some(json) = self.settings.update_in_memory(f)? else {
+            return Ok(Task::none());
+        };
+        if self.settings_save_in_flight.load(Ordering::Acquire) {
+            self.settings_dirty = true;
+            return Ok(Task::none());
+        }
+        Ok(self.spawn_settings_save(json))
+    }
+
     fn save_geometry_now(&mut self) {
         let (geom, maximized) = if let Some(ref pending) = self.pending_geom {
             (pending.clone(), false)
@@ -478,12 +528,22 @@ impl FinancialCalendarApp {
             height: geom.height.max(560),
             maximized,
         };
+        let mut geom_changed = false;
         if let Ok(json) = serde_json::to_string(&to_save) {
             let payload = format!("qml:{json}");
-            let _ = self.settings.update_and_save(|s| {
+            if let Ok(Some(_)) = self.settings.update_in_memory(|s| {
                 s.window_geometry = payload;
                 Ok(())
-            });
+            }) {
+                geom_changed = true;
+            }
+        }
+        if geom_changed
+            || self.settings_dirty
+            || self.settings_save_in_flight.load(Ordering::Acquire)
+        {
+            let _ = self.settings.save();
+            self.settings_dirty = false;
         }
     }
 
@@ -546,38 +606,41 @@ impl FinancialCalendarApp {
                 Task::none()
             }
             Message::SelectSource(src) => {
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.active_source = src.as_str().to_string();
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.focused_header = None;
                 self.dragging_header = None;
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::SetRegion(region) => {
                 let active = self.settings.data.active_source_enum();
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.set_selected_region(active, &region);
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::SetImpact(impact) => {
                 let active = self.settings.data.active_source_enum();
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.set_selected_impact(active, &impact);
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::SetQuickRange(range) => {
                 if range == QuickRange::Manual {
@@ -586,15 +649,16 @@ impl FinancialCalendarApp {
                     self.show_settings = true;
                     return Task::none();
                 }
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.selected_date.clear();
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.quick_range = range;
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::SearchEdited(val) => {
                 self.search_input = val.chars().take(1000).collect();
@@ -630,15 +694,16 @@ impl FinancialCalendarApp {
                 } else {
                     "asc"
                 };
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.set_sort(active, col_key.to_string(), next_dir.to_string());
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.focused_header = Some(index);
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::MoveColumn { old, new, shown } => {
                 if self.view.columns != shown || old == new {
@@ -651,15 +716,13 @@ impl FinancialCalendarApp {
                 }
                 let item = order.remove(old);
                 order.insert(new, item);
-                if let Err(err) = self
-                    .settings
-                    .update_and_save(|s| s.set_column_order(active, order))
-                {
-                    return self.show_feedback(err);
-                }
+                let save_task = match self.mutate_settings(|s| s.set_column_order(active, order)) {
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.focused_header = Some(new);
                 self.rebuild_view_preserve_partial_damage();
-                Task::none()
+                save_task
             }
             Message::FocusHeader(col) => {
                 self.focused_header = Some(col);
@@ -733,33 +796,35 @@ impl FinancialCalendarApp {
             }
             Message::SettingsDateCommit => self.commit_settings_date(),
             Message::SetAutoRefresh(mins) => {
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.auto_refresh_minutes = mins;
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.logs.info(if mins > 0 {
                     format!("Auto-refresh configurato ogni {mins} minuti")
                 } else {
                     "Auto-refresh disattivato".to_string()
                 });
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Message::SetNotificationLead(mins) => {
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.high_notification_minutes = mins;
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.logs.info(if mins > 0 {
                     format!("Notifiche HIGH configurate con anticipo di {mins} minuti")
                 } else {
                     "Notifiche HIGH disattivate".to_string()
                 });
-                self.check_notifications()
+                Task::batch([save_task, self.check_notifications()])
             }
             Message::ExportClicked(fmt) => {
                 if self.exporting || self.shutting_down || self.view.rows.is_empty() {
@@ -886,6 +951,24 @@ impl FinancialCalendarApp {
                 }
                 Task::none()
             }
+            Message::SettingsSaved(result) => {
+                let mut tasks = Vec::new();
+                if let Err(err) = result {
+                    self.logs.warn(&err);
+                    tasks.push(self.show_feedback(err));
+                }
+                if self.settings_dirty && !self.shutting_down {
+                    match self.settings.serialize() {
+                        Ok(json) => tasks.push(self.spawn_settings_save(json)),
+                        Err(err) => {
+                            self.settings_dirty = false;
+                            self.logs.warn(&err);
+                            tasks.push(self.show_feedback(err));
+                        }
+                    }
+                }
+                Task::batch(tasks)
+            }
             Message::KeyboardShortcut(key, modifiers) => {
                 if modifiers.control()
                     && let Key::Character(ref c) = key
@@ -935,15 +1018,16 @@ impl FinancialCalendarApp {
         }
         match validate_timezone(&draft) {
             Ok(valid) => {
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.timezone_name = valid.clone();
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.settings_tz_draft = valid;
                 self.rebuild_view_preserve_partial_damage();
-                Task::none()
+                save_task
             }
             Err(err) => {
                 self.settings_tz_draft = self.settings.data.timezone_name.clone();
@@ -959,12 +1043,13 @@ impl FinancialCalendarApp {
         }
         match normalize_selected_date(&draft) {
             Ok(valid) => {
-                if let Err(err) = self.settings.update_and_save(|s| {
+                let save_task = match self.mutate_settings(|s| {
                     s.selected_date = valid.clone();
                     Ok(())
                 }) {
-                    return self.show_feedback(err);
-                }
+                    Ok(t) => t,
+                    Err(err) => return self.show_feedback(err),
+                };
                 self.settings_date_draft = valid.clone();
                 self.quick_range = if valid.is_empty() {
                     QuickRange::All
@@ -972,7 +1057,7 @@ impl FinancialCalendarApp {
                     QuickRange::Manual
                 };
                 self.rebuild_view();
-                Task::none()
+                save_task
             }
             Err(err) => {
                 self.settings_date_draft = self.settings.data.selected_date.clone();
