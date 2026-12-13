@@ -339,15 +339,22 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 let is_selected = self.selected_row == Some(row_idx);
                 let is_next_high = row_data.next_high;
 
+                // Clamp separator quads strictly inside `visible` (eps=1e-3 on right edge) so
+                // iced_core 0.13's strict-`<` `is_within` skips masked fill_path on every row.
+                let line_x0 = bounds.x.max(visible.x);
+                let line_x1 = (bounds.x + self.table_w).min(visible.x + visible.width - 1e-3);
+                let line_w = (line_x1 - line_x0).max(0.0);
+
                 // 1px top border (selected only)
-                if is_selected {
+                let top_h = (visible.y + visible.height - row_y - 1e-3).min(1.0);
+                if is_selected && line_w > 0.0 && row_y >= visible.y && top_h > 0.0 {
                     renderer.fill_quad(
                         Quad {
                             bounds: Rectangle {
-                                x: bounds.x,
+                                x: line_x0,
                                 y: row_y,
-                                width: self.table_w,
-                                height: 1.0,
+                                width: line_w,
+                                height: top_h,
                             },
                             border: Border::default(),
                             shadow: Shadow::default(),
@@ -364,19 +371,23 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for VirtualTa
                 } else {
                     ThemeTokens::DIVIDER
                 };
-                renderer.fill_quad(
-                    Quad {
-                        bounds: Rectangle {
-                            x: bounds.x,
-                            y: row_y + ROW_HEIGHT - 1.0,
-                            width: self.table_w,
-                            height: 1.0,
+                let bot_y = row_y + ROW_HEIGHT - 1.0;
+                let bot_h = (visible.y + visible.height - bot_y - 1e-3).min(1.0);
+                if line_w > 0.0 && bot_y >= visible.y && bot_h > 0.0 {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle {
+                                x: line_x0,
+                                y: bot_y,
+                                width: line_w,
+                                height: bot_h,
+                            },
+                            border: Border::default(),
+                            shadow: Shadow::default(),
                         },
-                        border: Border::default(),
-                        shadow: Shadow::default(),
-                    },
-                    Background::Color(bottom_color),
-                );
+                        Background::Color(bottom_color),
+                    );
+                }
 
                 let content_y = row_y + 1.0;
                 let content_h = ROW_HEIGHT - 2.0; // 46px

@@ -8,12 +8,16 @@
 //! The shield lets cursor motion through so the base layer, wrapped in [`ModalBase`], can drop
 //! its hover state: while the modal is open the base sees the cursor as unavailable.
 
+use iced::advanced::image as adv_image;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
-use iced::{Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, event, mouse};
+use iced::{
+    Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, event,
+    mouse,
+};
 
 /// Transparent wrapper that captures any mouse press, release or wheel event over its bounds.
 pub struct ModalShield<'a, Message> {
@@ -518,6 +522,162 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalBackdrop<'_,
 impl<'a, Message: 'a> From<ModalBackdrop<'a, Message>> for Element<'a, Message> {
     fn from(backdrop: ModalBackdrop<'a, Message>) -> Self {
         Self::new(backdrop)
+    }
+}
+
+/// Draws a dropdown chevron directly in the same layer as its wrapped `pick_list`, replacing
+/// `stack![picker, chevron_overlay]` so each combo box avoids spawning an extra `with_layer`
+/// (5 fewer full-viewport `clip_mask` clears on `settings-modal-open`).
+pub struct ComboChevron<'a, Message> {
+    content: Element<'a, Message>,
+    chevron: adv_image::Handle,
+}
+
+impl<'a, Message> ComboChevron<'a, Message> {
+    pub fn new(content: impl Into<Element<'a, Message>>, chevron: adv_image::Handle) -> Self {
+        Self {
+            content: content.into(),
+            chevron,
+        }
+    }
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ComboChevron<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::image::Renderer as ImageRenderer;
+
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        let bounds = layout.bounds();
+        let chevron_bounds = Rectangle {
+            x: (bounds.x + bounds.width - 15.0 - 7.0).max(bounds.x),
+            y: bounds.y + 22.0,
+            width: 7.0,
+            height: 4.0,
+        };
+        renderer.draw_image(
+            adv_image::Image {
+                handle: self.chevron.clone(),
+                filter_method: adv_image::FilterMethod::Linear,
+                rotation: iced::Radians(0.0),
+                opacity: 1.0,
+                snap: true,
+            },
+            chevron_bounds,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(&mut tree.children[0], layout, renderer, translation)
+    }
+}
+
+impl<'a, Message: 'a> From<ComboChevron<'a, Message>> for Element<'a, Message> {
+    fn from(combo: ComboChevron<'a, Message>) -> Self {
+        Self::new(combo)
     }
 }
 

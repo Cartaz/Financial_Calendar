@@ -19,8 +19,8 @@ use iced::advanced::image as adv_image;
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Container, Row, Scrollable, Space, button, column, container, image as ui_image, mouse_area,
-    opaque, pick_list, row, scrollable, stack, text, text_input, tooltip,
+    Container, Row, Scrollable, Space, button, column, container, mouse_area, opaque, pick_list,
+    row, scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Element, Font, Length, Padding, Pixels, Point, Size, Subscription,
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::header::TableHeader;
 use self::log_view::VirtualLogView;
-use self::modal_shield::{ModalBackdrop, ModalBase, ModalShield};
+use self::modal_shield::{ComboChevron, ModalBackdrop, ModalBase, ModalShield};
 use self::neumorphic::{NeuKind, NeuSurface, neu_inset, neu_raised_soft, neu_raised_strong};
 use self::present_epoch::PresentEpoch;
 use self::table::VirtualTable;
@@ -1193,24 +1193,7 @@ impl FinancialCalendarApp {
             .style(styles::neu_pick_list)
             .menu_style(styles::neu_pick_list_menu);
 
-        let chevron_overlay = container(
-            ui_image(self.chevron_handle.clone())
-                .filter_method(adv_image::FilterMethod::Linear)
-                .width(Length::Fixed(7.0))
-                .height(Length::Fixed(4.0)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding {
-            top: 22.0,
-            right: 15.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .align_x(Horizontal::Right)
-        .align_y(Vertical::Top);
-
-        neu_raised_soft(stack![picker, chevron_overlay])
+        neu_raised_soft(ComboChevron::new(picker, self.chevron_handle.clone()))
             .radius(ThemeTokens::CONTROL_RADIUS)
             .width(Length::Fixed(width))
             .height(Length::Fixed(40.0))

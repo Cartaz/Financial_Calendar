@@ -98,6 +98,8 @@ struct FullCacheKey {
     kind: NeuKind,
     parity: u8,
     baked_plate: bool,
+    crop_top: u16,
+    crop_bot: u16,
 }
 
 #[derive(Clone)]
@@ -316,7 +318,16 @@ impl ShadowCache {
         }
         let r = key.radius_tenths as f32 / 10.0;
         let handle = match params {
-            Some(p) => rasterize_dual_shadow(key.w, key.h, r, key.parity, p, key.baked_plate),
+            Some(p) => rasterize_dual_shadow(
+                key.w,
+                key.h,
+                r,
+                key.parity,
+                p,
+                key.baked_plate,
+                u32::from(key.crop_top),
+                u32::from(key.crop_bot),
+            ),
             None => rasterize_inset_surface(key.w, key.h, r),
         };
         self.full_map.insert(key, (self.tick, handle.clone()));
@@ -444,6 +455,8 @@ pub(crate) fn small_shadow_for(
     bounds: Rectangle,
     radius: f32,
     kind: NeuKind,
+    clip_y_min: f32,
+    clip_y_max: f32,
 ) -> Option<(adv_image::Handle, Rectangle, bool)> {
     let params = kind.shadow_params()?;
     let w_px = bounds.width.round().max(1.0) as u32;
@@ -464,6 +477,20 @@ pub(crate) fn small_shadow_for(
         0
     };
     let parity = (extra_x as u8) | ((extra_y as u8) << 1);
+    let full_h = h_px + pad * 2 + extra_y;
+    let shadow_top = raw_y - extra_y as i32;
+    let shadow_bot = shadow_top + full_h as i32;
+    let (crop_top, crop_bot) = if !uses_half_scale {
+        let ct = ((clip_y_min.floor() as i32) - shadow_top).max(0) as u32;
+        let cb = (shadow_bot - (clip_y_max.ceil() as i32)).max(0) as u32;
+        if ct + cb < full_h {
+            (ct.min(u16::MAX as u32) as u16, cb.min(u16::MAX as u32) as u16)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
     let key = FullCacheKey {
         w: w_px,
         h: h_px,
@@ -471,14 +498,16 @@ pub(crate) fn small_shadow_for(
         kind,
         parity,
         baked_plate: false,
+        crop_top,
+        crop_bot,
     };
     let handle =
         SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
     let shadow_bounds = Rectangle {
         x: (raw_x - extra_x as i32) as f32,
-        y: (raw_y - extra_y as i32) as f32,
+        y: (shadow_top + i32::from(crop_top)) as f32,
         width: (w_px + pad * 2 + extra_x) as f32,
-        height: (h_px + pad * 2 + extra_y) as f32,
+        height: (full_h - u32::from(crop_top) - u32::from(crop_bot)) as f32,
     };
     Some((handle, shadow_bounds, uses_half_scale))
 }
@@ -954,6 +983,7 @@ fn rasterize_inset_surface(w: u32, h: u32, radius: f32) -> adv_image::Handle {
 
 /// Rasterize analytical dual Gaussian shadows matching `RaisedSurface.qml` draw order
 /// (dark shadow underneath, light highlight shadow on top).
+#[allow(clippy::too_many_arguments)]
 fn rasterize_dual_shadow(
     w: u32,
     h: u32,
@@ -961,19 +991,25 @@ fn rasterize_dual_shadow(
     parity: u8,
     p: ShadowParams,
     baked_plate: bool,
+    crop_top: u32,
+    crop_bot: u32,
 ) -> adv_image::Handle {
     let pad = p.pad;
     let extra_x = u32::from(parity & 1);
     let extra_y = u32::from((parity >> 1) & 1);
     let full_w = w.saturating_add(pad * 2 + extra_x).max(2);
     let full_h = h.saturating_add(pad * 2 + extra_y).max(2);
-    let scale = if !baked_plate && (full_w > 500 || full_h > 500) {
+    let scale = if !baked_plate && crop_top == 0 && crop_bot == 0 && (full_w > 500 || full_h > 500) {
         2u32
     } else {
         1u32
     };
     let img_w = full_w.div_ceil(scale).max(1);
-    let img_h = full_h.div_ceil(scale).max(1);
+    let (y_start, img_h) = if scale == 1 && crop_top + crop_bot < full_h {
+        (crop_top, (full_h - crop_top - crop_bot).max(1))
+    } else {
+        (0, full_h.div_ceil(scale).max(1))
+    };
     let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
 
     let wf = w as f32;
@@ -989,9 +1025,10 @@ fn rasterize_dual_shadow(
     let inner_skip_x = (bx - r - 2.0).max(0.0);
     let inner_skip_y = (by - r - 2.0).max(0.0);
 
-    for y in 0..img_h {
+    for ry in 0..img_h {
+        let y = y_start + ry;
         let py = (y as f32 * step + half_step) - cy;
-        let row_offset = (y as usize) * (img_w as usize) * 4;
+        let row_offset = (ry as usize) * (img_w as usize) * 4;
         let skip_row = py.abs() < inner_skip_y;
         for x in 0..img_w {
             let px = (x as f32 * step + half_step) - cx;
@@ -1324,6 +1361,8 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     kind: effective_kind,
                     parity: 0,
                     baked_plate: true,
+                    crop_top: 0,
+                    crop_bot: 0,
                 };
                 SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params))
             };
@@ -1565,6 +1604,8 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     kind: effective_kind,
                     parity,
                     baked_plate: false,
+                    crop_top: 0,
+                    crop_bot: 0,
                 };
                 let handle = SHADOW_CACHE
                     .with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
@@ -1951,7 +1992,7 @@ mod tests {
             Some(p),
             false,
         );
-        let reference = rasterize_dual_shadow(w, h, r, 0, p, false);
+        let reference = rasterize_dual_shadow(w, h, r, 0, p, false, 0, 0);
         let (ww, wh, w_px) = extract_rgba(&wide);
         let (rw, rh, r_px) = extract_rgba(&reference);
         assert_eq!((ww, wh), (rw, rh));
@@ -1984,7 +2025,7 @@ mod tests {
 
         let wide_plate =
             cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, Some(p), true);
-        let ref_plate = rasterize_dual_shadow(w, h, r, 0, p, true);
+        let ref_plate = rasterize_dual_shadow(w, h, r, 0, p, true, 0, 0);
         let (_, _, wp) = extract_rgba(&wide_plate);
         let (_, _, rp) = extract_rgba(&ref_plate);
         let max_premul_diff = |a_px: &[u8], b_px: &[u8]| -> u8 {
