@@ -97,6 +97,9 @@ struct FullCacheKey {
     radius_tenths: u16,
     kind: NeuKind,
     parity: u8,
+    baked_plate: bool,
+    crop_top: u16,
+    crop_bot: u16,
 }
 
 #[derive(Clone)]
@@ -118,6 +121,7 @@ struct WideCapKey {
     h: u32,
     radius_tenths: u16,
     kind: NeuKind,
+    baked_plate: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,6 +130,7 @@ struct WideCacheKey {
     h: u32,
     radius_tenths: u16,
     kind: NeuKind,
+    baked_plate: bool,
 }
 
 struct WideCaps {
@@ -196,7 +201,7 @@ impl ShadowCache {
             transparent_1x1: adv_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
             tick: 0,
             max_full_entries,
-            max_wide_entries: 3,
+            max_wide_entries: 4,
             max_edge_entries,
         }
     }
@@ -207,7 +212,8 @@ impl ShadowCache {
         h: u32,
         radius_tenths: u16,
         kind: NeuKind,
-        params: ShadowParams,
+        params: Option<ShadowParams>,
+        baked_plate: bool,
     ) -> adv_image::Handle {
         self.tick = self.tick.wrapping_add(1);
         let key = WideCacheKey {
@@ -215,6 +221,7 @@ impl ShadowCache {
             h,
             radius_tenths,
             kind,
+            baked_plate,
         };
         if let Some((used, handle)) = self.wide_map.get_mut(&key) {
             *used = self.tick;
@@ -234,6 +241,7 @@ impl ShadowCache {
             h,
             radius_tenths,
             kind,
+            baked_plate,
         };
         if !self.wide_caps.contains_key(&cap_key)
             && self.wide_caps.len() >= self.max_wide_entries
@@ -249,7 +257,10 @@ impl ShadowCache {
         let (used, caps) = self.wide_caps.entry(cap_key).or_insert_with(|| {
             (
                 tick,
-                build_wide_caps(h, radius_tenths as f32 / 10.0, params),
+                match params {
+                    Some(p) => build_wide_caps(h, radius_tenths as f32 / 10.0, p, baked_plate),
+                    None => build_wide_inset_caps(h, radius_tenths as f32 / 10.0),
+                },
             )
         });
         *used = tick;
@@ -286,7 +297,11 @@ impl ShadowCache {
         handle
     }
 
-    fn get_or_build_full(&mut self, key: FullCacheKey, params: ShadowParams) -> adv_image::Handle {
+    fn get_or_build_full(
+        &mut self,
+        key: FullCacheKey,
+        params: Option<ShadowParams>,
+    ) -> adv_image::Handle {
         self.tick = self.tick.wrapping_add(1);
         if let Some((used, handle)) = self.full_map.get_mut(&key) {
             *used = self.tick;
@@ -301,13 +316,20 @@ impl ShadowCache {
         {
             self.full_map.remove(&oldest_key);
         }
-        let handle = rasterize_dual_shadow(
-            key.w,
-            key.h,
-            key.radius_tenths as f32 / 10.0,
-            key.parity,
-            params,
-        );
+        let r = key.radius_tenths as f32 / 10.0;
+        let handle = match params {
+            Some(p) => rasterize_dual_shadow(
+                key.w,
+                key.h,
+                r,
+                key.parity,
+                p,
+                key.baked_plate,
+                u32::from(key.crop_top),
+                u32::from(key.crop_bot),
+            ),
+            None => rasterize_inset_surface(key.w, key.h, r),
+        };
         self.full_map.insert(key, (self.tick, handle.clone()));
         handle
     }
@@ -433,6 +455,8 @@ pub(crate) fn small_shadow_for(
     bounds: Rectangle,
     radius: f32,
     kind: NeuKind,
+    clip_y_min: f32,
+    clip_y_max: f32,
 ) -> Option<(adv_image::Handle, Rectangle, bool)> {
     let params = kind.shadow_params()?;
     let w_px = bounds.width.round().max(1.0) as u32;
@@ -453,19 +477,39 @@ pub(crate) fn small_shadow_for(
         0
     };
     let parity = (extra_x as u8) | ((extra_y as u8) << 1);
+    let full_h = h_px + pad * 2 + extra_y;
+    let shadow_top = raw_y - extra_y as i32;
+    let shadow_bot = shadow_top + full_h as i32;
+    let (crop_top, crop_bot) = if !uses_half_scale {
+        let ct = ((clip_y_min.floor() as i32) - shadow_top).max(0) as u32;
+        let cb = (shadow_bot - (clip_y_max.ceil() as i32)).max(0) as u32;
+        if ct + cb < full_h {
+            (
+                ct.min(u16::MAX as u32) as u16,
+                cb.min(u16::MAX as u32) as u16,
+            )
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
     let key = FullCacheKey {
         w: w_px,
         h: h_px,
         radius_tenths,
         kind,
         parity,
+        baked_plate: false,
+        crop_top,
+        crop_bot,
     };
-    let handle = SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params));
+    let handle = SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
     let shadow_bounds = Rectangle {
         x: (raw_x - extra_x as i32) as f32,
-        y: (raw_y - extra_y as i32) as f32,
+        y: (shadow_top + i32::from(crop_top)) as f32,
         width: (w_px + pad * 2 + extra_x) as f32,
-        height: (h_px + pad * 2 + extra_y) as f32,
+        height: (full_h - u32::from(crop_top) - u32::from(crop_bot)) as f32,
     };
     Some((handle, shadow_bounds, uses_half_scale))
 }
@@ -534,6 +578,108 @@ fn eval_shadow_rgba(px: f32, py: f32, bx: f32, by: f32, r: f32, p: ShadowParams)
     }
     let out_rgb = (a_light / out_a).clamp(0.0, 1.0);
     let c = (out_rgb * 255.0 + 0.5) as u8;
+    let a = (out_a * 255.0 + 0.5) as u8;
+    [c, c, c, a]
+}
+
+/// Analytical dual Gaussian shadow with the opaque `ThemeTokens::SURFACE` plate and crisp 1px
+/// `ThemeTokens::DIVIDER` rounded border baked into the already-allocated interior pixels.
+/// Lets text-only controls (`neu_btn`, source tabs) draw in the parent layer with zero extra
+/// `with_layer` clip-mask clears and zero per-frame rounded-rect fill/stroke tessellation.
+#[inline]
+fn eval_shadow_with_plate_rgba(
+    px: f32,
+    py: f32,
+    bx: f32,
+    by: f32,
+    r: f32,
+    p: ShadowParams,
+) -> [u8; 4] {
+    let plate_sd = sd_round_rect(px, py, bx, by, r);
+    if plate_sd <= -1.5 {
+        return [20, 20, 20, 255]; // ThemeTokens::SURFACE (#141414)
+    }
+    if plate_sd >= 0.5 {
+        return eval_shadow_rgba(px, py, bx, by, r, p);
+    }
+
+    const SURF_C: f32 = 20.0 / 255.0; // ThemeTokens::SURFACE (#141414)
+    const DIV_C: f32 = 35.0 / 255.0; // ThemeTokens::DIVIDER (#232323)
+    let plate_cov = (0.5 - plate_sd).clamp(0.0, 1.0);
+    let inner_cov = (0.5 - (plate_sd + 1.0)).clamp(0.0, 1.0);
+    let border_cov = (plate_cov - inner_cov).clamp(0.0, 1.0);
+
+    if plate_sd <= -0.5 {
+        // Strictly inside the plate: composite 1px DIVIDER over opaque SURFACE.
+        let out_c = DIV_C * border_cov + SURF_C * (1.0 - border_cov);
+        let c = (out_c * 255.0 + 0.5) as u8;
+        return [c, c, c, 255];
+    }
+
+    // Outer anti-aliased edge (`-0.5 < plate_sd < 0.5`): composite DIVIDER over shadow.
+    let dark_sd = sd_round_rect(px - p.dark_offset.0, py - p.dark_offset.1, bx, by, r);
+    let light_sd = sd_round_rect(px - p.light_offset.0, py - p.light_offset.1, bx, by, r);
+    let a_dark = (p.dark_alpha * shadow_coverage(dark_sd, p.dark_blur)).clamp(0.0, 1.0);
+    let a_light = (p.light_alpha * shadow_coverage(light_sd, p.light_blur)).clamp(0.0, 1.0);
+    let sh_a = a_light + a_dark * (1.0 - a_light);
+    let sh_c = if sh_a > 0.0015 {
+        (a_light / sh_a).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let out_a = plate_cov + sh_a * (1.0 - plate_cov);
+    if out_a <= 0.0015 {
+        return [0, 0, 0, 0];
+    }
+    let out_c = ((DIV_C * plate_cov + sh_c * sh_a * (1.0 - plate_cov)) / out_a).clamp(0.0, 1.0);
+    let c = (out_c * 255.0 + 0.5) as u8;
+    let a = (out_a * 255.0 + 0.5) as u8;
+    [c, c, c, a]
+}
+
+/// Analytical 3-layer inset bevel matching `InsetSurface.qml` (`INSET_DARK` -> `INSET_LIGHT` -> `SURFACE`).
+#[inline]
+fn eval_inset_rgba(x: f32, y: f32, w: f32, h: f32, r: f32) -> [u8; 4] {
+    const DARK_C: f32 = 9.0 / 255.0; // ThemeTokens::INSET_DARK (#090909)
+    const LIGHT_C: f32 = 30.0 / 255.0; // ThemeTokens::INSET_LIGHT (#1E1E1E)
+    const SURF_C: f32 = 20.0 / 255.0; // ThemeTokens::SURFACE (#141414)
+
+    let bx0 = w * 0.5;
+    let by0 = h * 0.5;
+    let r0 = r.min(bx0).min(by0);
+    let cov0 = (0.5 - sd_round_rect(x - bx0, y - by0, bx0, by0, r0)).clamp(0.0, 1.0);
+    if cov0 <= 0.0015 {
+        return [0, 0, 0, 0];
+    }
+
+    let mut pm_c = DARK_C * cov0;
+    let mut out_a = cov0;
+
+    if w > 4.0 && h > 4.0 {
+        let bx1 = (w - 2.0) * 0.5;
+        let by1 = (h - 2.0) * 0.5;
+        let r1 = (r - 1.0).max(0.0).min(bx1).min(by1);
+        let cov1 =
+            (0.5 - sd_round_rect(x - (2.0 + bx1), y - (2.0 + by1), bx1, by1, r1)).clamp(0.0, 1.0);
+        if cov1 > 0.0 {
+            pm_c = LIGHT_C * cov1 + pm_c * (1.0 - cov1);
+            out_a = cov1 + out_a * (1.0 - cov1);
+        }
+
+        let bx2 = (w - 4.0) * 0.5;
+        let by2 = (h - 4.0) * 0.5;
+        let r2 = (r - 2.0).max(0.0).min(bx2).min(by2);
+        let cov2 =
+            (0.5 - sd_round_rect(x - (3.0 + bx2), y - (3.0 + by2), bx2, by2, r2)).clamp(0.0, 1.0);
+        if cov2 > 0.0 {
+            pm_c = SURF_C * cov2 + pm_c * (1.0 - cov2);
+            out_a = cov2 + out_a * (1.0 - cov2);
+        }
+    }
+
+    let out_c = (pm_c / out_a).clamp(0.0, 1.0);
+    let c = (out_c * 255.0 + 0.5) as u8;
     let a = (out_a * 255.0 + 0.5) as u8;
     [c, c, c, a]
 }
@@ -733,7 +879,7 @@ fn build_ring_corners(r: f32, c: u32, p: ShadowParams) -> RingCorners {
     }
 }
 
-fn build_wide_caps(h: u32, r: f32, p: ShadowParams) -> WideCaps {
+fn build_wide_caps(h: u32, r: f32, p: ShadowParams, baked_plate: bool) -> WideCaps {
     let pad = p.pad;
     let c = corner_inset_for(r, p);
     let ref_w = c * 2 + 4;
@@ -753,16 +899,23 @@ fn build_wide_caps(h: u32, r: f32, p: ShadowParams) -> WideCaps {
 
     for y in 0..full_h {
         let py = (y as f32 + 0.5) - cy;
-        center_col.push(eval_shadow_rgba(0.0, py, bx, by, r, p));
+        let eval = |px: f32| {
+            if baked_plate {
+                eval_shadow_with_plate_rgba(px, py, bx, by, r, p)
+            } else {
+                eval_shadow_rgba(px, py, bx, by, r, p)
+            }
+        };
+        center_col.push(eval(0.0));
         let row_off = (y as usize) * (cap_w as usize) * 4;
         for rx in 0..cap_w {
             let lx = (rx as f32 + 0.5) - cx;
-            let l_px = eval_shadow_rgba(lx, py, bx, by, r, p);
+            let l_px = eval(lx);
             let idx = row_off + (rx as usize) * 4;
             left_cap[idx..idx + 4].copy_from_slice(&l_px);
 
             let rpx = ((right_x0 + rx) as f32 + 0.5) - cx;
-            let r_px = eval_shadow_rgba(rpx, py, bx, by, r, p);
+            let r_px = eval(rpx);
             right_cap[idx..idx + 4].copy_from_slice(&r_px);
         }
     }
@@ -777,27 +930,89 @@ fn build_wide_caps(h: u32, r: f32, p: ShadowParams) -> WideCaps {
     }
 }
 
+fn build_wide_inset_caps(h: u32, r: f32) -> WideCaps {
+    let cap_w = (r.ceil() as u32) + 5;
+    let ref_w = cap_w * 2 + 4;
+    let wf = ref_w as f32;
+    let hf = h as f32;
+    let right_x0 = ref_w - cap_w;
+
+    let mut left_cap = vec![0u8; (cap_w as usize) * (h as usize) * 4];
+    let mut right_cap = vec![0u8; (cap_w as usize) * (h as usize) * 4];
+    let mut center_col = Vec::with_capacity(h as usize);
+
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        center_col.push(eval_inset_rgba(wf * 0.5, py, wf, hf, r));
+        let row_off = (y as usize) * (cap_w as usize) * 4;
+        for rx in 0..cap_w {
+            let l_px = eval_inset_rgba(rx as f32 + 0.5, py, wf, hf, r);
+            let idx = row_off + (rx as usize) * 4;
+            left_cap[idx..idx + 4].copy_from_slice(&l_px);
+
+            let r_px = eval_inset_rgba((right_x0 + rx) as f32 + 0.5, py, wf, hf, r);
+            right_cap[idx..idx + 4].copy_from_slice(&r_px);
+        }
+    }
+
+    WideCaps {
+        cap_w,
+        full_h: h,
+        pad: 0,
+        left_cap,
+        right_cap,
+        center_col,
+    }
+}
+
+fn rasterize_inset_surface(w: u32, h: u32, radius: f32) -> adv_image::Handle {
+    let wf = w as f32;
+    let hf = h as f32;
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        let row_off = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            let px_rgba = eval_inset_rgba(x as f32 + 0.5, py, wf, hf, radius);
+            if px_rgba[3] != 0 {
+                let idx = row_off + (x as usize) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&px_rgba);
+            }
+        }
+    }
+    adv_image::Handle::from_rgba(w, h, rgba)
+}
+
 /// Rasterize analytical dual Gaussian shadows matching `RaisedSurface.qml` draw order
 /// (dark shadow underneath, light highlight shadow on top).
+#[allow(clippy::too_many_arguments)]
 fn rasterize_dual_shadow(
     w: u32,
     h: u32,
     radius: f32,
     parity: u8,
     p: ShadowParams,
+    baked_plate: bool,
+    crop_top: u32,
+    crop_bot: u32,
 ) -> adv_image::Handle {
     let pad = p.pad;
     let extra_x = u32::from(parity & 1);
     let extra_y = u32::from((parity >> 1) & 1);
     let full_w = w.saturating_add(pad * 2 + extra_x).max(2);
     let full_h = h.saturating_add(pad * 2 + extra_y).max(2);
-    let scale = if full_w > 500 || full_h > 500 {
+    let scale = if !baked_plate && crop_top == 0 && crop_bot == 0 && (full_w > 500 || full_h > 500)
+    {
         2u32
     } else {
         1u32
     };
     let img_w = full_w.div_ceil(scale).max(1);
-    let img_h = full_h.div_ceil(scale).max(1);
+    let (y_start, img_h) = if scale == 1 && crop_top + crop_bot < full_h {
+        (crop_top, (full_h - crop_top - crop_bot).max(1))
+    } else {
+        (0, full_h.div_ceil(scale).max(1))
+    };
     let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
 
     let wf = w as f32;
@@ -813,16 +1028,25 @@ fn rasterize_dual_shadow(
     let inner_skip_x = (bx - r - 2.0).max(0.0);
     let inner_skip_y = (by - r - 2.0).max(0.0);
 
-    for y in 0..img_h {
+    for ry in 0..img_h {
+        let y = y_start + ry;
         let py = (y as f32 * step + half_step) - cy;
-        let row_offset = (y as usize) * (img_w as usize) * 4;
+        let row_offset = (ry as usize) * (img_w as usize) * 4;
         let skip_row = py.abs() < inner_skip_y;
         for x in 0..img_w {
             let px = (x as f32 * step + half_step) - cx;
             if skip_row && px.abs() < inner_skip_x {
+                if baked_plate {
+                    let idx = row_offset + (x as usize) * 4;
+                    rgba[idx..idx + 4].copy_from_slice(&[20, 20, 20, 255]);
+                }
                 continue;
             }
-            let px_rgba = eval_shadow_rgba(px, py, bx, by, r, p);
+            let px_rgba = if baked_plate {
+                eval_shadow_with_plate_rgba(px, py, bx, by, r, p)
+            } else {
+                eval_shadow_rgba(px, py, bx, by, r, p)
+            };
             if px_rgba[3] == 0 {
                 continue;
             }
@@ -853,6 +1077,7 @@ pub struct NeuSurface<'a, Message> {
     focused: bool,
     interactive: bool,
     stable_slot: bool,
+    baked_plate: bool,
 }
 
 impl<'a, Message> NeuSurface<'a, Message> {
@@ -875,6 +1100,7 @@ impl<'a, Message> NeuSurface<'a, Message> {
             focused: false,
             interactive: false,
             stable_slot: true,
+            baked_plate: false,
         }
     }
 
@@ -916,6 +1142,15 @@ impl<'a, Message> NeuSurface<'a, Message> {
 
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self
+    }
+
+    /// Bake the surface plate/border (or inset bevel) into the cached 1:1 RGBA image so text-only
+    /// controls (`neu_btn`, source tabs) draw directly in the parent layer without an extra
+    /// `with_layer` clip-mask clear or per-frame rounded-rect fill/stroke tessellation.
+    /// Callers pass `!hidpi` so HiDPI screens keep vector borders via the layered path.
+    pub fn baked_plate(mut self, baked: bool) -> Self {
+        self.baked_plate = baked;
         self
     }
 }
@@ -1099,6 +1334,90 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             self.kind
         };
 
+        let use_baked = self.baked_plate && !self.focused;
+        if use_baked {
+            let w_px = bounds.width.round().max(1.0) as u32;
+            let h_px = bounds.height.round().max(1.0) as u32;
+            let radius_tenths = (self.radius * 10.0).round() as u16;
+            let params = effective_kind.shadow_params();
+            let pad = params.map_or(0, |p| p.pad);
+            let min_wide_w = params.map_or((self.radius.ceil() as u32 + 5) * 2, |p| {
+                corner_inset_for(self.radius, p) * 2
+            });
+
+            let handle = if w_px > 240 && h_px > 44 && h_px <= 160 && w_px > min_wide_w {
+                SHADOW_CACHE.with(|cache| {
+                    cache.borrow_mut().get_or_build_wide(
+                        w_px,
+                        h_px,
+                        radius_tenths,
+                        effective_kind,
+                        params,
+                        true,
+                    )
+                })
+            } else {
+                let key = FullCacheKey {
+                    w: w_px,
+                    h: h_px,
+                    radius_tenths,
+                    kind: effective_kind,
+                    parity: 0,
+                    baked_plate: true,
+                    crop_top: 0,
+                    crop_bot: 0,
+                };
+                SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params))
+            };
+
+            let img_bounds = Rectangle {
+                x: (bounds.x.round() as i32 - pad as i32) as f32,
+                y: (bounds.y.round() as i32 - pad as i32) as f32,
+                width: (w_px + pad * 2) as f32,
+                height: (h_px + pad * 2) as f32,
+            };
+            if self.opacity < 0.999 {
+                // Disabled: the vector path keeps the plate opaque and fades only border and
+                // shadow. An opaque SURFACE quad under the faded image gives the same result in
+                // the same layer (quads render before images), so the layer structure, and with
+                // it the damage, does not change when a control toggles enabled/disabled.
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: self.radius.into(),
+                        },
+                        shadow: Shadow::default(),
+                    },
+                    Background::Color(ThemeTokens::SURFACE),
+                );
+            }
+            renderer.draw_image(
+                adv_image::Image {
+                    handle,
+                    filter_method: adv_image::FilterMethod::Linear,
+                    rotation: iced::Radians(0.0),
+                    opacity: self.opacity,
+                    snap: true,
+                },
+                img_bounds,
+            );
+            // iced_tiny_skia draws layer text strictly after layer images, so text-only children
+            // render cleanly on top of the baked plate without opening a child layer.
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                viewport,
+            );
+            return;
+        }
+
         if let Some(params) = effective_kind.shadow_params() {
             let w_px = bounds.width.round().max(1.0) as u32;
             let h_px = bounds.height.round().max(1.0) as u32;
@@ -1263,7 +1582,8 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                         h_px,
                         radius_tenths,
                         effective_kind,
-                        params,
+                        Some(params),
+                        false,
                     )
                 });
                 let shadow_bounds = Rectangle {
@@ -1304,9 +1624,12 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                     radius_tenths,
                     kind: effective_kind,
                     parity,
+                    baked_plate: false,
+                    crop_top: 0,
+                    crop_bot: 0,
                 };
-                let handle =
-                    SHADOW_CACHE.with(|cache| cache.borrow_mut().get_or_build_full(key, params));
+                let handle = SHADOW_CACHE
+                    .with(|cache| cache.borrow_mut().get_or_build_full(key, Some(params)));
                 let shadow_bounds = Rectangle {
                     x: (raw_x - extra_x as i32) as f32,
                     y: (raw_y - extra_y as i32) as f32,
@@ -1662,7 +1985,14 @@ mod tests {
         let p = NeuKind::RaisedSoft.shadow_params().unwrap();
         let mut cache = ShadowCache::new(24, 2);
         for h in 45..=160u32 {
-            let _ = cache.get_or_build_wide(600, h, (r * 10.0) as u16, NeuKind::RaisedSoft, p);
+            let _ = cache.get_or_build_wide(
+                600,
+                h,
+                (r * 10.0) as u16,
+                NeuKind::RaisedSoft,
+                Some(p),
+                false,
+            );
         }
         assert!(cache.wide_caps.len() <= cache.max_wide_entries);
         assert!(cache.wide_map.len() <= cache.max_wide_entries);
@@ -1675,8 +2005,9 @@ mod tests {
         let r = ThemeTokens::CONTROL_RADIUS;
         let p = NeuKind::RaisedSoft.shadow_params().unwrap();
         let mut cache = ShadowCache::new(24, 2);
-        let wide = cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, p);
-        let reference = rasterize_dual_shadow(w, h, r, 0, p);
+        let wide =
+            cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, Some(p), false);
+        let reference = rasterize_dual_shadow(w, h, r, 0, p, false, 0, 0);
         let (ww, wh, w_px) = extract_rgba(&wide);
         let (rw, rh, r_px) = extract_rgba(&reference);
         assert_eq!((ww, wh), (rw, rh));
@@ -1696,6 +2027,51 @@ mod tests {
         assert!(
             max_premul_diff <= 1,
             "wide h-slice shadow premultiplied diff was {max_premul_diff}/255"
+        );
+    }
+
+    #[test]
+    fn wide_hslice_baked_plate_and_inset_match_full_raster() {
+        let w = 433u32;
+        let h = 62u32;
+        let r = ThemeTokens::CONTROL_RADIUS;
+        let p = NeuKind::RaisedSoft.shadow_params().unwrap();
+        let mut cache = ShadowCache::new(24, 2);
+
+        let wide_plate =
+            cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::RaisedSoft, Some(p), true);
+        let ref_plate = rasterize_dual_shadow(w, h, r, 0, p, true, 0, 0);
+        let (_, _, wp) = extract_rgba(&wide_plate);
+        let (_, _, rp) = extract_rgba(&ref_plate);
+        let max_premul_diff = |a_px: &[u8], b_px: &[u8]| -> u8 {
+            a_px.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b_px.as_chunks::<4>().0.iter())
+                .map(|(a, b)| {
+                    let da = a[3].abs_diff(b[3]);
+                    let pr_a = (u16::from(a[0]) * u16::from(a[3]) + 127) / 255;
+                    let pr_b = (u16::from(b[0]) * u16::from(b[3]) + 127) / 255;
+                    da.max(pr_a.abs_diff(pr_b) as u8)
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let max_diff_plate = max_premul_diff(wp, rp);
+        assert!(
+            max_diff_plate <= 1,
+            "wide baked plate premultiplied diff was {max_diff_plate}/255"
+        );
+
+        let wide_inset =
+            cache.get_or_build_wide(w, h, (r * 10.0) as u16, NeuKind::Inset, None, true);
+        let ref_inset = rasterize_inset_surface(w, h, r);
+        let (_, _, wi) = extract_rgba(&wide_inset);
+        let (_, _, ri) = extract_rgba(&ref_inset);
+        let max_diff_inset = max_premul_diff(wi, ri);
+        assert!(
+            max_diff_inset <= 1,
+            "wide baked inset premultiplied diff was {max_diff_inset}/255"
         );
     }
 }

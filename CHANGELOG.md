@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.1.1] - 2026-12-16
+
+### Prestazioni 120 Hz e I/O asincrono
+- **25/25 interazioni rapide (`instant`) sotto `7,0 ms` p99** (target 120 Hz `< 8,334 ms`), misurate con A/B interlacciato `N = 1000` contro `v2.1.0` sullo stesso harness e lo stesso P-core:
+  - Peggior `instant` p99: **8,98 → 6,44 ms (−28%)** (`settings-modal-open`); `settings-commit-tz`: **6,07 → 1,77 ms (−71%)**; `header-column-move`: **4,19 → 1,66 ms (−60%)**; `sort-column-numeric`: **5,25 → 2,24 ms (−57%)**; `sort-column-natural`: **5,06 → 2,48 ms (−51%)**; `filter-impact-change`: **4,08 → 2,20 ms (−46%)**; `filter-region-change`: **3,66 → 2,13 ms (−42%)**; `source-switch-tab`: **6,03 → 4,15 ms (−31%)**; `logs-panel-toggle`: **4,63 → 3,67 ms (−21%)**; `cold-start-first-paint`: **21,79 → 18,48 ms (−15%)**.
+  - Nessuna interazione peggiora oltre +10% e +0,5 ms.
+- **RAM invariata**: RSS a riposo e di picco entro 0,3 MB da `v2.1.0` (34 / 53 MB), heap vivo a riposo +72 KB.
+- **Rendering `tiny-skia` a 120 Hz**:
+  - `ModalBackdrop`: sfondo modale suddiviso in 4 strisce disgiunte attorno alla finestra opaca con inset `1e-3`, evitando il fallback mascherato di `iced_core::Rectangle::is_within` (2,1× più lento).
+  - Baking `1×` di piastra/bordo/bevel nelle immagini RGBA cachate di `NeuSurface` per bottoni, tab sorgente e `pick_list` (con bordo `ACCENT` on-demand a menu aperto); su schermi HiDPI (`2×`) resta attivo il path vettoriale. Layer per frame ridotti da `27 → 8` sul modale impostazioni, `21 → 7` sulla UI base e `19 → 5` in resize.
+  - `ComboChevron` inline al posto di `stack!`, ritaglio verticale delle ombre dell'header sul clip visibile (`−27%` pixel ombra) e clamping dei separatori in `VirtualTable` per evitare il percorso mascherato.
+- **Zero I/O disco sul thread UI**:
+  - Persistenza `settings.json`, cache `calendar_*.json` ed export CSV/ICS spostati su `tokio::task::spawn_blocking` con coalescenza, guardie a sequenza monotona anti-race e flush sincrono garantito alla chiusura; il blocco del thread UI durante l'export (`ui_block_p99_ms`) scende a **1,17–1,27 ms**.
+- **Core in-place**:
+  - `CalendarView::resort` (con tie-breaking cronologico originale deterministico) e `CalendarView::reorder_columns` in place senza ricostruire l'intera vista su ordinamento e spostamento colonne.
+
+### Correzioni e verifiche
+- Una modifica alle impostazioni o alla cache non va più persa se la scrittura in background fallisce: viene ritentata alla modifica successiva o in chiusura, anche se la chiusura arriva prima che la UI abbia visto l'errore.
+- Un export CSV/ICS avviato subito prima della chiusura viene completato in chiusura invece di andare perso.
+- La riga selezionata segue l'evento dopo un ordinamento o un filtro (prima restava evidenziato un altro evento, difetto già presente in 2.1.0).
+- Controlli disabilitati, primo frame su schermi HiDPI e bordo del combo aperto disegnati come in 2.1.0; gli errori del salvataggio in chiusura finiscono su stderr.
+- Parità visiva verificata contro `v2.1.0` su 35 stati: max diff `4/255` a `1×` (buffer age 1, 2 e 3, nessun frame stantio nuovo rispetto a 2.1.0), max diff `1/255` a `2×` HiDPI; cambiano di proposito solo gli stati della selezione dopo ordinamento e filtro.
+- Clamping dei bordi superiore e inferiore in `VirtualTable` anche per scroll frazionari da touchpad; 26/26 test (`16` unit + `10` parity) verdi.
+
 ## [2.1.0] - 2026-12-10
 
 ### Prestazioni 60 Hz e RAM

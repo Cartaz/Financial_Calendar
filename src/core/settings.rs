@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
@@ -332,6 +333,7 @@ fn migrate_legacy_keys(raw: &Map<String, Value>) -> Map<String, Value> {
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    save_state: Arc<Mutex<u64>>,
     pub data: UserSettings,
 }
 
@@ -339,12 +341,17 @@ impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            save_state: Arc::new(Mutex::new(0)),
             data: UserSettings::default(),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn save_state(&self) -> Arc<Mutex<u64>> {
+        Arc::clone(&self.save_state)
     }
 
     pub fn load(&mut self) {
@@ -475,18 +482,43 @@ impl SettingsStore {
         self.data = s;
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| format!("serializzazione impostazioni fallita: {e}"))?;
-        atomic_write_text(&self.path, &json)
-            .map_err(|e| format!("Impossibile salvare la modifica: {e}"))
+    pub fn serialize(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.data)
+            .map_err(|e| format!("serializzazione impostazioni fallita: {e}"))
     }
 
-    /// Apply a mutation atomically; if validation or disk save fails, roll back in-memory state.
-    pub fn update_and_save(
+    pub fn write_serialized_locked(
+        path: &Path,
+        state: &Mutex<u64>,
+        json: &str,
+        seq: Option<u64>,
+    ) -> Result<(), String> {
+        let mut latest = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = seq {
+            if s < *latest {
+                return Ok(());
+            }
+            *latest = s;
+        }
+        atomic_write_text(path, json).map_err(|e| format!("Impossibile salvare la modifica: {e}"))
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let json = self.serialize()?;
+        Self::write_serialized_locked(&self.path, &self.save_state, &json, None)
+    }
+
+    pub fn save_sequenced(&self, seq: u64) -> Result<(), String> {
+        let json = self.serialize()?;
+        Self::write_serialized_locked(&self.path, &self.save_state, &json, Some(seq))
+    }
+
+    /// Validate and apply a mutation in memory atomically; rolls back on error.
+    /// Returns `Ok(Some(json))` when settings changed and need persistence, or `Ok(None)` if unchanged.
+    pub fn update_in_memory(
         &mut self,
         f: impl FnOnce(&mut UserSettings) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let previous = self.data.clone();
         if let Err(err) = f(&mut self.data) {
             self.data = previous;
@@ -497,12 +529,81 @@ impl SettingsStore {
             return Err(err);
         }
         if self.data == previous {
-            return Ok(());
+            return Ok(None);
         }
-        if let Err(err) = self.save() {
+        match self.serialize() {
+            Ok(json) => Ok(Some(json)),
+            Err(err) => {
+                self.data = previous;
+                Err(err)
+            }
+        }
+    }
+
+    /// Apply a mutation atomically; if validation or disk save fails, roll back in-memory state.
+    pub fn update_and_save(
+        &mut self,
+        f: impl FnOnce(&mut UserSettings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let previous = self.data.clone();
+        let Some(json) = self.update_in_memory(f)? else {
+            return Ok(());
+        };
+        if let Err(err) = Self::write_serialized_locked(&self.path, &self.save_state, &json, None) {
             self.data = previous;
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_in_memory_validates_rolls_back_and_persists_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut store = SettingsStore::new(path.clone());
+
+        // No-op returns Ok(None)
+        assert_eq!(store.update_in_memory(|_| Ok(())).unwrap(), None);
+
+        // Invalid mutation rolls back
+        assert!(
+            store
+                .update_in_memory(|s| {
+                    s.active_source = "invalid".to_string();
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(store.data.active_source, "forexfactory");
+
+        // Valid mutation serializes and round-trips through locked atomic write
+        let json = store
+            .update_in_memory(|s| {
+                s.active_source = "combined".to_string();
+                Ok(())
+            })
+            .unwrap()
+            .expect("changed settings produce json");
+        SettingsStore::write_serialized_locked(store.path(), &store.save_state(), &json, Some(2))
+            .expect("locked write");
+
+        // Stale sequenced write must not overwrite newer persisted snapshot.
+        let stale_json = serde_json::to_string_pretty(&UserSettings::default()).unwrap();
+        SettingsStore::write_serialized_locked(
+            store.path(),
+            &store.save_state(),
+            &stale_json,
+            Some(1),
+        )
+        .expect("stale write skipped");
+
+        let mut reloaded = SettingsStore::new(path);
+        reloaded.load();
+        assert_eq!(reloaded.data.active_source, "combined");
     }
 }

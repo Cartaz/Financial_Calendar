@@ -246,12 +246,18 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
 
         // Shadow layer extends 8px below the 42px header (into the 10px gap above VirtualTable)
         // so soft drop shadows render cleanly while never overlapping VirtualTable at y+52.
+        // Adding 0.01px lets vertically pre-cropped shadows satisfy `iced_core::Rectangle::is_within`
+        // (which uses strict `<` on bottom edge) without altering the integer clip mask.
+        let shadow_clip_max_h = (viewport.y + viewport.height - visible.y).max(0.0);
+        let shadow_visible_h = (visible.height + 8.0).min(shadow_clip_max_h);
         let shadow_clip = Rectangle {
             x: visible.x,
             y: visible.y,
             width: visible.width,
-            height: (visible.height + 8.0 + eps).min(viewport.y + viewport.height - visible.y),
+            height: (shadow_visible_h + 0.01 + eps).min(shadow_clip_max_h),
         };
+        let shadow_y_min = visible.y;
+        let shadow_y_max = visible.y + shadow_visible_h;
         let plate_clip = Rectangle {
             x: visible.x,
             y: visible.y,
@@ -283,7 +289,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for TableHeader<'
                     NeuKind::RaisedSoft
                 };
                 if let Some((handle, shadow_bounds, uses_half_scale)) =
-                    small_shadow_for(surf, r, kind)
+                    small_shadow_for(surf, r, kind, shadow_y_min, shadow_y_max)
                 {
                     let (filter_method, snap) = if uses_half_scale {
                         (adv_image::FilterMethod::Linear, false)
