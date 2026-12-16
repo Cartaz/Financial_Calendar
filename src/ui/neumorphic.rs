@@ -1334,9 +1334,7 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             self.kind
         };
 
-        // Disabled (translucent) surfaces keep the vector path: it draws an opaque plate and fades
-        // only border and shadow, which a single baked image at `opacity` cannot reproduce.
-        let use_baked = self.baked_plate && !self.focused && self.opacity >= 0.999;
+        let use_baked = self.baked_plate && !self.focused;
         if use_baked {
             let w_px = bounds.width.round().max(1.0) as u32;
             let h_px = bounds.height.round().max(1.0) as u32;
@@ -1378,6 +1376,24 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
                 width: (w_px + pad * 2) as f32,
                 height: (h_px + pad * 2) as f32,
             };
+            if self.opacity < 0.999 {
+                // Disabled: the vector path keeps the plate opaque and fades only border and
+                // shadow. An opaque SURFACE quad under the faded image gives the same result in
+                // the same layer (quads render before images), so the layer structure, and with
+                // it the damage, does not change when a control toggles enabled/disabled.
+                renderer.fill_quad(
+                    Quad {
+                        bounds,
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: self.radius.into(),
+                        },
+                        shadow: Shadow::default(),
+                    },
+                    Background::Color(ThemeTokens::SURFACE),
+                );
+            }
             renderer.draw_image(
                 adv_image::Image {
                     handle,
