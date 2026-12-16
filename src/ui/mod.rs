@@ -11,8 +11,6 @@ mod text_metrics;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::advanced::image as adv_image;
@@ -154,11 +152,17 @@ pub enum Message {
     Quit,
 }
 
+/// (old index, source, utc_dt, event_name, country) of the selected row.
+type SelectedIdentity = (usize, CalendarSource, String, String, String);
+
 pub struct FinancialCalendarApp {
     xdg: XdgPaths,
     debug: bool,
     settings: SettingsStore,
-    settings_save_in_flight: Arc<AtomicBool>,
+    /// A background settings write was spawned and its `SettingsSaved` is not handled yet.
+    /// Cleared only in that handler, so the exit flush also covers a write that failed after
+    /// finishing but before the UI saw the error.
+    settings_save_in_flight: bool,
     settings_dirty: bool,
     settings_save_seq: u64,
     cache: CalendarCache,
@@ -295,7 +299,7 @@ impl FinancialCalendarApp {
             xdg,
             debug: flags.debug,
             settings,
-            settings_save_in_flight: Arc::new(AtomicBool::new(false)),
+            settings_save_in_flight: false,
             settings_dirty: false,
             settings_save_seq: 0,
             cache,
@@ -353,9 +357,11 @@ impl FinancialCalendarApp {
     }
 
     /// Identity of the selected event, so the highlight can follow it when rows move.
-    fn selected_identity(&self) -> Option<(CalendarSource, String, String, String)> {
-        let row = self.view.rows.get(self.selected_row?)?;
+    fn selected_identity(&self) -> Option<SelectedIdentity> {
+        let idx = self.selected_row?;
+        let row = self.view.rows.get(idx)?;
         Some((
+            idx,
             row.source,
             row.utc_dt.clone(),
             row.event_name.clone(),
@@ -364,12 +370,22 @@ impl FinancialCalendarApp {
     }
 
     /// Re-point the selection at the same event after a re-sort or rebuild; clear it if the
-    /// event is no longer shown instead of highlighting whatever row took its index.
-    fn restore_selection(&mut self, id: Option<(CalendarSource, String, String, String)>) {
-        self.selected_row = id.and_then(|(src, dt, name, country)| {
-            self.view.rows.iter().position(|r| {
-                r.source == src && r.utc_dt == dt && r.event_name == name && r.country == country
-            })
+    /// event is no longer shown instead of highlighting whatever row took its index. Among
+    /// indistinguishable duplicates, keep the one nearest the old index.
+    fn restore_selection(&mut self, id: Option<SelectedIdentity>) {
+        self.selected_row = id.and_then(|(old, src, dt, name, country)| {
+            self.view
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.source == src
+                        && r.utc_dt == dt
+                        && r.event_name == name
+                        && r.country == country
+                })
+                .map(|(i, _)| i)
+                .min_by_key(|&i| i.abs_diff(old))
         });
     }
 
@@ -507,23 +523,14 @@ impl FinancialCalendarApp {
     }
 
     fn spawn_settings_save(&mut self, json: String) -> Task<Message> {
-        struct InFlightReset(Arc<AtomicBool>);
-        impl Drop for InFlightReset {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-
-        self.settings_save_in_flight.store(true, Ordering::Release);
+        self.settings_save_in_flight = true;
         self.settings_dirty = false;
         self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
         let seq = self.settings_save_seq;
-        let in_flight = Arc::clone(&self.settings_save_in_flight);
         let path = self.settings.path().to_path_buf();
         let save_state = self.settings.save_state();
         Task::perform(
             async move {
-                let _reset = InFlightReset(in_flight);
                 tokio::task::spawn_blocking(move || {
                     SettingsStore::write_serialized_locked(&path, &save_state, &json, Some(seq))
                 })
@@ -535,8 +542,10 @@ impl FinancialCalendarApp {
     }
 
     /// Validate and mutate settings synchronously on the UI thread, then persist `settings.json`
-    /// asynchronously on the blocking pool (coalesced & serialized via `save_lock`, flushed
-    /// synchronously on exit) so disk `fsync` never stalls a 120Hz frame.
+    /// asynchronously on the blocking pool (one write in flight, later changes coalesced via
+    /// `settings_dirty`; writes ordered by the sequence check in `write_serialized_locked` under
+    /// `SettingsStore::save_state`; flushed synchronously on exit) so disk `fsync` never stalls
+    /// a 120Hz frame.
     fn mutate_settings(
         &mut self,
         f: impl FnOnce(&mut UserSettings) -> Result<(), String>,
@@ -544,7 +553,7 @@ impl FinancialCalendarApp {
         let Some(json) = self.settings.update_in_memory(f)? else {
             return Ok(Task::none());
         };
-        if self.settings_save_in_flight.load(Ordering::Acquire) {
+        if self.settings_save_in_flight {
             self.settings_dirty = true;
             return Ok(Task::none());
         }
@@ -574,10 +583,7 @@ impl FinancialCalendarApp {
                 geom_changed = true;
             }
         }
-        if geom_changed
-            || self.settings_dirty
-            || self.settings_save_in_flight.load(Ordering::Acquire)
-        {
+        if geom_changed || self.settings_dirty || self.settings_save_in_flight {
             self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
             // Last chance to persist: the in-memory log dies with the process, so report on stderr.
             if let Err(err) = self.settings.save_sequenced(self.settings_save_seq) {
@@ -1098,6 +1104,7 @@ impl FinancialCalendarApp {
                 Task::none()
             }
             Message::SettingsSaved(result) => {
+                self.settings_save_in_flight = false;
                 let mut tasks = Vec::new();
                 let mut respawned = false;
                 if self.settings_dirty && !self.shutting_down {
