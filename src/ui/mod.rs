@@ -981,7 +981,8 @@ impl FinancialCalendarApp {
                 seq,
                 result,
             } => {
-                if self.pending_cache_saves.get(&source).copied() == Some(seq) {
+                // A failed write stays pending so the exit flush retries it.
+                if result.is_ok() && self.pending_cache_saves.get(&source).copied() == Some(seq) {
                     self.pending_cache_saves.remove(&source);
                 }
                 if let Err(err) = result {
@@ -1071,18 +1072,28 @@ impl FinancialCalendarApp {
             }
             Message::SettingsSaved(result) => {
                 let mut tasks = Vec::new();
-                if let Err(err) = result {
-                    self.logs.warn(&err);
-                    tasks.push(self.show_feedback(err));
-                }
+                let mut respawned = false;
                 if self.settings_dirty && !self.shutting_down {
                     match self.settings.serialize() {
-                        Ok(json) => tasks.push(self.spawn_settings_save(json)),
+                        Ok(json) => {
+                            tasks.push(self.spawn_settings_save(json));
+                            respawned = true;
+                        }
                         Err(err) => {
                             self.settings_dirty = false;
                             self.logs.warn(&err);
                             tasks.push(self.show_feedback(err));
                         }
+                    }
+                }
+                if let Err(err) = result {
+                    self.logs.warn(&err);
+                    tasks.push(self.show_feedback(err));
+                    // The in-memory change is kept. Unless a newer full snapshot is already being
+                    // written, retry it with the next change or on exit (`save_geometry_now`
+                    // flushes while `settings_dirty`), without a retry loop.
+                    if !respawned {
+                        self.settings_dirty = true;
                     }
                 }
                 Task::batch(tasks)
