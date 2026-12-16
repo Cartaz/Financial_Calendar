@@ -11,6 +11,7 @@ mod text_metrics;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::advanced::image as adv_image;
@@ -152,6 +153,28 @@ pub enum Message {
     Quit,
 }
 
+/// A CSV/ICS export shared by the blocking task and the exit flush; `done` makes sure the
+/// file is written once, by whichever side gets there first.
+#[derive(Clone)]
+struct ExportJob {
+    path: PathBuf,
+    format: &'static str,
+    rows: Arc<Vec<ViewRow>>,
+    done: Arc<Mutex<bool>>,
+}
+
+impl ExportJob {
+    fn run(&self) -> Result<usize, String> {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return Ok(self.rows.len());
+        }
+        let written = write_export(&self.path, self.format, &self.rows)?;
+        *done = true;
+        Ok(written)
+    }
+}
+
 /// (old index, source, utc_dt, event_name, country) of the selected row.
 type SelectedIdentity = (usize, CalendarSource, String, String, String);
 
@@ -195,6 +218,8 @@ pub struct FinancialCalendarApp {
 
     exporting: bool,
     pending_export_rows: Option<Vec<ViewRow>>,
+    /// Export being written on the blocking pool; finished synchronously on exit if needed.
+    export_job: Option<ExportJob>,
     feedback: String,
     feedback_seq: u64,
 
@@ -328,6 +353,7 @@ impl FinancialCalendarApp {
             settings_date_draft,
             exporting: false,
             pending_export_rows: None,
+            export_job: None,
             feedback: String::new(),
             feedback_seq: 0,
             window_id: None,
@@ -338,9 +364,11 @@ impl FinancialCalendarApp {
             geom_seq: 0,
             maximized,
             shutting_down: false,
-            flag_handles: flag_handles(false),
-            chevron_handle: chevron_handle(false),
-            hidpi: false,
+            // Until the first ScaleFactorChanged, assume HiDPI: the vector path is right at any
+            // scale, while 1x baked plates would be upscaled (blurry) on a 2x display.
+            flag_handles: flag_handles(true),
+            chevron_handle: chevron_handle(true),
+            hidpi: true,
             started_at: Instant::now(),
         };
 
@@ -622,6 +650,11 @@ impl FinancialCalendarApp {
                     eprintln!("financial-calendar: salvataggio cache in chiusura fallito: {err}");
                 }
             }
+        }
+        if let Some(job) = self.export_job.take()
+            && let Err(err) = job.run()
+        {
+            eprintln!("financial-calendar: export in chiusura fallito: {err}");
         }
         self.logs.info("Chiusura ordinata completata");
         iced::exit()
@@ -967,14 +1000,19 @@ impl FinancialCalendarApp {
                     self.exporting = false;
                     return Task::none();
                 };
+                let job = ExportJob {
+                    path: path.clone(),
+                    format,
+                    rows: Arc::new(rows),
+                    done: Arc::new(Mutex::new(false)),
+                };
+                let bg = job.clone();
+                self.export_job = Some(job);
                 Task::perform(
                     async move {
-                        let path_for_io = path.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            write_export(&path_for_io, format, &rows)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("task export interrotto: {e}")));
+                        let result = tokio::task::spawn_blocking(move || bg.run())
+                            .await
+                            .unwrap_or_else(|e| Err(format!("task export interrotto: {e}")));
                         (format, path, result)
                     },
                     |(format, path, result)| Message::ExportCompleted {
@@ -990,6 +1028,7 @@ impl FinancialCalendarApp {
                 result,
             } => {
                 self.exporting = false;
+                self.export_job = None;
                 if self.shutting_down {
                     return Task::none();
                 }

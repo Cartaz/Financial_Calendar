@@ -677,11 +677,15 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ComboChevron<'_, 
             chevron_bounds,
         );
         if self.baked_open_border && styles::take_pick_list_opened() {
-            let layer_bounds = Rectangle {
+            let expanded = Rectangle {
                 x: bounds.x - 1.0,
                 y: bounds.y - 1.0,
                 width: bounds.width + 2.0,
                 height: bounds.height + 2.0,
+            };
+            // Same clipping as NeuSurface: never draw the ring past the parent viewport.
+            let Some(layer_bounds) = expanded.intersection(viewport) else {
+                return;
             };
             renderer.with_layer(layer_bounds, |renderer| {
                 renderer.fill_quad(

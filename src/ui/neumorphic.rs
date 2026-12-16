@@ -1334,7 +1334,9 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             self.kind
         };
 
-        let use_baked = self.baked_plate && !self.focused;
+        // Disabled (translucent) surfaces keep the vector path: it draws an opaque plate and fades
+        // only border and shadow, which a single baked image at `opacity` cannot reproduce.
+        let use_baked = self.baked_plate && !self.focused && self.opacity >= 0.999;
         if use_baked {
             let w_px = bounds.width.round().max(1.0) as u32;
             let h_px = bounds.height.round().max(1.0) as u32;
