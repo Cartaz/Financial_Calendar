@@ -115,7 +115,12 @@ impl CalendarView {
     /// `build_calendar_view`, avoiding full event filtering, timestamp formatting and dedup.
     pub fn resort(&mut self, sort_key: &str, sort_direction: &str) {
         let rows = std::mem::take(&mut self.rows);
-        let order = std::mem::take(&mut self.row_chron_order);
+        let mut order = std::mem::take(&mut self.row_chron_order);
+        // `rows` is public: if it was edited behind our back, `zip` would drop rows. Treat the
+        // current order as chronological instead of losing data.
+        if order.len() != rows.len() {
+            order = (0..rows.len()).collect();
+        }
         let (rows, order) = sort_rows_with_order(rows, order, sort_key, sort_direction == "desc");
         self.rows = rows;
         self.row_chron_order = order;
@@ -975,5 +980,18 @@ mod tests {
             assert_eq!(view.sort_key, rebuilt.sort_key);
             assert_eq!(view.sort_direction, rebuilt.sort_direction);
         }
+
+        // `rows` is public: a row added from outside must survive the next resort.
+        let mut extra = view.rows[0].clone();
+        extra.event_name = "Extra".to_string();
+        view.rows.push(extra);
+        let before = view.rows.len();
+        view.resort("event_name", "asc");
+        assert_eq!(
+            view.rows.len(),
+            before,
+            "resort dropped rows after an external edit"
+        );
+        assert!(view.rows.iter().any(|r| r.event_name == "Extra"));
     }
 }

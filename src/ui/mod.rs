@@ -352,6 +352,27 @@ impl FinancialCalendarApp {
         self.rebuild_view_impl(true);
     }
 
+    /// Identity of the selected event, so the highlight can follow it when rows move.
+    fn selected_identity(&self) -> Option<(CalendarSource, String, String, String)> {
+        let row = self.view.rows.get(self.selected_row?)?;
+        Some((
+            row.source,
+            row.utc_dt.clone(),
+            row.event_name.clone(),
+            row.country.clone(),
+        ))
+    }
+
+    /// Re-point the selection at the same event after a re-sort or rebuild; clear it if the
+    /// event is no longer shown instead of highlighting whatever row took its index.
+    fn restore_selection(&mut self, id: Option<(CalendarSource, String, String, String)>) {
+        self.selected_row = id.and_then(|(src, dt, name, country)| {
+            self.view.rows.iter().position(|r| {
+                r.source == src && r.utc_dt == dt && r.event_name == name && r.country == country
+            })
+        });
+    }
+
     fn rebuild_view_preserve_partial_damage(&mut self) {
         self.rebuild_view_impl(false);
     }
@@ -372,12 +393,9 @@ impl FinancialCalendarApp {
                     .take(15)
                     .zip(self.view.rows.iter().take(15))
                     .any(|(a, b)| a.event_name != b.event_name || a.utc_dt != b.utc_dt));
+        let selected = self.selected_identity();
         self.view = new_view;
-        if let Some(sel) = self.selected_row
-            && sel >= self.view.rows.len()
-        {
-            self.selected_row = None;
-        }
+        self.restore_selection(selected);
         if bulk_changed {
             self.table_coalesce_rev = self.table_coalesce_rev.wrapping_add(1);
         }
@@ -561,7 +579,12 @@ impl FinancialCalendarApp {
             || self.settings_save_in_flight.load(Ordering::Acquire)
         {
             self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
-            let _ = self.settings.save_sequenced(self.settings_save_seq);
+            // Last chance to persist: the in-memory log dies with the process, so report on stderr.
+            if let Err(err) = self.settings.save_sequenced(self.settings_save_seq) {
+                eprintln!(
+                    "financial-calendar: salvataggio impostazioni in chiusura fallito: {err}"
+                );
+            }
             self.settings_dirty = false;
         }
     }
@@ -584,12 +607,14 @@ impl FinancialCalendarApp {
                 && !st.last_refresh.is_empty()
             {
                 self.cache_save_seq = self.cache_save_seq.wrapping_add(1);
-                let _ = self.cache.save_sequenced(
+                if let Err(err) = self.cache.save_sequenced(
                     src,
                     &st.events,
                     &st.last_refresh,
                     self.cache_save_seq,
-                );
+                ) {
+                    eprintln!("financial-calendar: salvataggio cache in chiusura fallito: {err}");
+                }
             }
         }
         self.logs.info("Chiusura ordinata completata");
@@ -766,7 +791,9 @@ impl FinancialCalendarApp {
                     .take(15)
                     .map(|r| (r.event_name.clone(), r.utc_dt.clone()))
                     .collect();
+                let selected = self.selected_identity();
                 self.view.resort(col_key, next_dir);
+                self.restore_selection(selected);
                 if self
                     .view
                     .rows
